@@ -9,11 +9,11 @@ from unittest import mock
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
-import cleaner_core as core
-import health_check as health
-import main
-from checkup_ui import CheckupPage, FindingCard, ToolDialog
-from maintenance_ui import PreviewDialog
+from c_cleaner_plus import cleaner_core as core
+from c_cleaner_plus import health_check as health
+from c_cleaner_plus import app as main
+from c_cleaner_plus.checkup_ui import CheckupPage, FindingCard, ToolDialog
+from c_cleaner_plus.maintenance_ui import PreviewDialog
 
 
 class CheckupTests(unittest.TestCase):
@@ -154,6 +154,57 @@ class CheckupTests(unittest.TestCase):
         self.assertEqual(result['skipped'],1)
         self.assertTrue(path.exists())
 
+    def test_checkup_permanent_deletion_revalidates_once_per_file(self):
+        removed = self.file('cache/remove')
+        replaced = self.file('cache/replace')
+        kept = self.file('cache/keep')
+        plan = health.reviewed_plan(self.scan(builtins=[self.rule()])['rows'])
+        replaced.write_bytes(b'changed after review')
+        self.store.set('exclusions', [str(kept)])
+        with (mock.patch.object(core, 'has_link_ancestor', wraps=core.has_link_ancestor) as ancestors,
+              mock.patch.object(core, 'audit_deletion') as duplicate_guard):
+            result = core.execute_checkup_plan(plan, True, None, lambda path: False)
+        self.assertEqual(ancestors.call_count, 3)
+        duplicate_guard.assert_not_called()
+        self.assertEqual(result['success'], 1)
+        self.assertFalse(removed.exists())
+        self.assertTrue(replaced.exists() and kept.exists())
+
+    def test_checkup_batches_recycling_and_preserves_unchecked_files(self):
+        for index in range(261):
+            self.file(f'cache/{index}')
+        plan = health.reviewed_plan(self.scan(builtins=[self.rule()])['rows'])
+        unchecked = plan['items'][0]
+        unchecked['selected'] = False
+        batches = []
+        def recycle(items, validate, stop):
+            batches.append(len(items))
+            outcomes = {}
+            for item in items:
+                self.assertIsNone(validate(item))
+                os.unlink(item['path'])
+                outcomes[item['path']] = ('deleted', '')
+            return outcomes
+        result = core.execute_checkup_plan(plan, False, None, lambda path: False, recycle_batch=recycle)
+        self.assertEqual(batches, [128, 128, 4])
+        self.assertEqual(result['success'], 260)
+        self.assertTrue(os.path.isfile(unchecked['path']))
+
+    def test_checkup_stops_between_recycle_batches(self):
+        for index in range(130):
+            self.file(f'cache/{index}')
+        plan = health.reviewed_plan(self.scan(builtins=[self.rule()])['rows'])
+        stop = threading.Event()
+        batches = []
+        def recycle(items, validate, task_stop):
+            batches.append(len(items))
+            task_stop.set()
+            return {item['path']: ('skipped', 'cancelled') for item in items}
+        result = core.execute_checkup_plan(plan, False, stop, lambda path: False, recycle_batch=recycle)
+        self.assertEqual(batches, [128])
+        self.assertTrue(result['cancelled'])
+        self.assertEqual(len(list((self.data/'cache').iterdir())), 130)
+
     def test_retry_contains_only_failed_items_and_keeps_original_evidence(self):
         self.file('cache/one');self.file('cache/two')
         report=self.scan(builtins=[self.rule()])
@@ -263,21 +314,35 @@ class CheckupWidgetTests(unittest.TestCase):
             self.assertEqual(dialog.page.stack.count(),len(sections))
             self.dispose(dialog);self.dispose(window)
 
-    def test_cleanup_uses_recycle_bin_and_exposes_failure_retry(self):
+    def test_preview_defaults_to_permanent_deletion_and_offers_recycling(self):
+        self.file('cache/file')
+        plan = health.reviewed_plan(self.scan(builtins=[self.rule()])['rows'])
+        dialog = PreviewDialog([], main, plan=plan, choose_cleanup_mode=True)
+        self.addCleanup(self.dispose, dialog)
+        self.assertTrue(dialog.permanent_cleanup)
+        self.assertEqual(dialog.cleanup_mode.itemText(0), '立即释放空间（永久删除）')
+        dialog.cleanup_mode.setCurrentIndex(1)
+        self.assertFalse(dialog.permanent_cleanup)
+
+    def test_permanent_cleanup_requires_confirmation_and_recycle_does_not(self):
         self.file('cache/file')
         page=CheckupPage(self.host_window(),main)
         self.addCleanup(self.dispose,page)
         report=self.scan(builtins=[self.rule()]);page.on_finished('scan',report,'')
-        fake=types.SimpleNamespace(exec=lambda:True,deleteLater=lambda:None)
-        captured={}
-        def run(key,callback):
-            captured['key']=key
-            return callback()
-        with (mock.patch('checkup_ui.PreviewDialog',return_value=fake),mock.patch.object(page,'run',side_effect=run),
-              mock.patch.object(core,'execute_plan',return_value={}) as execute):
-            page.clean_selected()
-        self.assertIs(execute.call_args.args[2],False)
-        self.assertEqual(captured['key'],'clean')
+        for permanent, confirmed, should_run in ((True, False, False), (True, True, True), (False, False, True)):
+            with self.subTest(permanent=permanent, confirmed=confirmed):
+                fake = types.SimpleNamespace(exec=lambda: True, deleteLater=lambda: None, permanent_cleanup=permanent)
+                with (mock.patch('c_cleaner_plus.checkup_ui.PreviewDialog', return_value=fake),
+                      mock.patch.object(main, 'MessageBox') as confirm,
+                      mock.patch.object(page, 'run', side_effect=lambda key, callback: callback()),
+                      mock.patch.object(core, 'execute_checkup_plan') as execute):
+                    confirm.return_value.exec.return_value = confirmed
+                    page.clean_selected()
+                self.assertEqual(confirm.called, permanent)
+                self.assertEqual(execute.called, should_run)
+                if should_run:
+                    self.assertIs(execute.call_args.args[1], permanent)
+                    self.assertIs(execute.call_args.kwargs['recycle_batch'], main.recycle_reviewed_batch)
 
     def test_scan_worker_preserves_manual_selections_and_produces_findings(self):
         from PySide6.QtTest import QTest

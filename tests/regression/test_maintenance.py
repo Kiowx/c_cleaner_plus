@@ -10,9 +10,9 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import cleaner_core as core
-import main
-from maintenance_ui import MaintenancePage, PreviewDialog, RowsModel, ReviewPackDialog
+from c_cleaner_plus import cleaner_core as core
+from c_cleaner_plus import app as main
+from c_cleaner_plus.maintenance_ui import MaintenancePage, PreviewDialog, RowsModel, ReviewPackDialog
 from PySide6.QtWidgets import QDialogButtonBox
 
 
@@ -275,7 +275,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(len(paths), len(set(paths)))
 
     def test_version_is_consistent(self):
-        self.assertEqual(main.CURRENT_VERSION, "0.8.4")
+        self.assertEqual(main.CURRENT_VERSION, "0.8.5")
         self.assertEqual(core.VERSION, main.CURRENT_VERSION)
 
     def test_cloud_language_updates_preserve_bundled_new_labels(self):

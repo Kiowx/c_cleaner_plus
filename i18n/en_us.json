@@ -1,8 +1,8 @@
 {
   "code": "en_us",
   "label": "English",
-  "version": 12,
-  "updated_at": "2026-11-06",
+  "version": 13,
+  "updated_at": "2026-11-28",
   "translations": {
     "C盘强力清理工具": "C Cleaner Plus",
     "常规清理": "Standard Cleanup",
@@ -1406,6 +1406,13 @@
     "正在生成清理建议": "Preparing cleanup suggestions",
     "正在汇总软件排行": "Summarizing software storage",
     "正在汇总大目录": "Summarizing large folders",
-    "已统计 {count} 个文件": "Counted {count} files"
+    "已统计 {count} 个文件": "Counted {count} files",
+    "清理方式": "Cleanup method",
+    "立即释放空间（永久删除）": "Reclaim space now (permanently delete)",
+    "确认永久删除": "Confirm permanent deletion",
+    "将永久删除已勾选的 {count} 个文件。文件不会移入回收站，删除后无法恢复。": "{count} selected files will be permanently deleted. They will not go to the Recycle Bin and cannot be recovered.",
+    "已执行永久删除。": "Permanent deletion was used.",
+    "移入回收站后，清空回收站才会释放空间。": "Empty the Recycle Bin to reclaim this space.",
+    "Windows 无法将此文件移入回收站，已保留该文件": "Windows could not recycle this file. The file was kept."
   }
 }

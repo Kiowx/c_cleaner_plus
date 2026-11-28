@@ -14,9 +14,9 @@ from qfluentwidgets import (ScrollArea, StrongBodyLabel, BodyLabel, CaptionLabel
                            PrimaryPushButton, PushButton, ComboBox, CheckBox, ProgressBar,
                            CardWidget, TextEdit)
 
-import cleaner_core as core
-import health_check as health
-from maintenance_ui import PreviewDialog, MaintenancePage, button, hint, table, size, selected_row
+from . import cleaner_core as core
+from . import health_check as health
+from .maintenance_ui import PreviewDialog, MaintenancePage, button, hint, table, size, selected_row
 
 
 class ToolDialog(QDialog):
@@ -326,8 +326,9 @@ class CheckupPage(ScrollArea):
             transitions = '；'.join(f"{drive} 可用 {size(before)} → {size(result['free_after'][drive])}"
                           for drive, before in result.get('free_before', {}).items()
                           if before is not None and result.get('free_after', {}).get(drive) is not None)
+            cleanup_note = self.tr("已执行永久删除。") if result.get('permanent') else self.tr("移入回收站后，清空回收站才会释放空间。")
             self.metrics.setText(f"{transitions}。处理逻辑体积 {size(result['estimated_bytes'])}；磁盘可用空间变化 {size(delta)}。"
-                                 "文件默认移入回收站，空间变化还会受到其他程序写入影响。")
+                                 + cleanup_note)
             done = {core.canonical(item['path']) for item in result['items'] if item['status']=='deleted'}
             if self.report:
                 for row in self.report['rows']:
@@ -411,16 +412,36 @@ class CheckupPage(ScrollArea):
         if not plan['items']:
             self.status.setText("没有可处理的文件，请重新体检。")
             return
-        dialog = PreviewDialog([], self.host, self.main_window, "体检清理预览", plan=plan)
-        accepted = dialog.exec()
-        if accepted and any(item['selected'] for item in plan['items']):
-            self.last_plan = plan
-            def execute():
-                with core.JobLock(core.current_store().directory):
-                    return core.execute_plan(plan, self.host.delete_path, False, self.stop, protected=self.host.is_protected_system_path,
-                                             progress=self.cleanProgress.emit, kind="一键体检清理")
-            self.run('clean', execute)
-        dialog.deleteLater()
+        dialog = PreviewDialog([], self.host, self.main_window, "体检清理预览", plan=plan, choose_cleanup_mode=True)
+        try:
+            accepted = dialog.exec()
+            permanent = dialog.permanent_cleanup
+        finally:
+            dialog.deleteLater()
+        if not accepted:
+            return
+        selected_count = sum(bool(item['selected']) for item in plan['items'])
+        if not selected_count:
+            return
+        if permanent:
+            confirm = self.host.MessageBox(self.tr("确认永久删除"), self.tr_format(
+                "将永久删除已勾选的 {count} 个文件。文件不会移入回收站，删除后无法恢复。", count=selected_count),
+                self.main_window)
+            confirm.yesButton.setText(self.tr("永久删除"))
+            confirm.yesButton.setAutoDefault(False)
+            confirm.yesButton.setDefault(False)
+            confirm.cancelButton.setText(self.tr("取消"))
+            confirm.cancelButton.setDefault(True)
+            confirm.cancelButton.setFocus()
+            if not confirm.exec():
+                return
+        self.last_plan = plan
+        def execute():
+            with core.JobLock(core.current_store().directory):
+                return core.execute_checkup_plan(plan, permanent, self.stop, protected=self.host.is_protected_system_path,
+                                                 progress=self.cleanProgress.emit,
+                                                 recycle_batch=self.host.recycle_reviewed_batch)
+        self.run('clean', execute)
 
     def retry_failed(self):
         if self.last_plan and self.last_result:

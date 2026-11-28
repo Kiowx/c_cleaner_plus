@@ -23,8 +23,9 @@ import time
 import uuid
 from pathlib import Path
 from typing import Callable
+from itertools import groupby, islice
 
-VERSION = "0.8.4"
+VERSION = "0.8.5"
 _store: Store | None = None
 _local = threading.local()
 _policy_cache = None
@@ -570,6 +571,8 @@ def build_plan(rules: list, stop: threading.Event | None = None, protected: Call
 
 def clean_rules(rules, delete, permanent, stop=None, log=lambda message: None, protected=None, progress=None):
     """Delete confirmed rules incrementally, without constructing a preview."""
+    if not callable(delete):
+        raise TypeError("delete must be callable")
     scan = CandidateScan(rules, stop, protected)
     roots = {os.path.splitdrive(canonical(str(rule[1])))[0] + os.sep for rule in rules if len(rule) >= 5 and rule[3]}
     result = _execute_items(iter(scan), scan.plan["id"], roots, 0, delete, permanent, stop, log, protected, progress, "常规清理")
@@ -600,6 +603,8 @@ def free_change(root: str, before) -> int:
 
 def execute_plan(plan: dict, delete: Callable, permanent: bool, stop=None, log=lambda s: None,
                  protected=None, progress=None, kind="常规清理") -> dict:
+    if not callable(delete):
+        raise TypeError("delete must be callable")
     if not plan.get("complete"):
         raise ValueError("扫描不完整，请缩小范围或解决读取错误后重新预览")
     selected = [dict(item) for item in plan["items"] if item.get("selected")]
@@ -608,7 +613,100 @@ def execute_plan(plan: dict, delete: Callable, permanent: bool, stop=None, log=l
     return _execute_items(iter(selected), plan["id"], roots, len(selected), delete, permanent, stop, log, protected, progress, kind)
 
 
-def _execute_items(items, plan_id, roots, total, delete, permanent, stop, log, protected, progress, kind):
+def execute_checkup_plan(plan: dict, permanent: bool, stop, protected, progress=None, recycle_batch=None) -> dict:
+    """Execute only explicitly reviewed files, with one guard at the backend."""
+    if not plan.get("complete"):
+        raise ValueError("扫描不完整，请重新预览")
+    selected = [item for item in plan["items"] if item.get("selected")]
+    if any(item["kind"] != "file" for item in selected):
+        raise ValueError("体检清理只处理已勾选的文件")
+    if not permanent and recycle_batch is None:
+        raise ValueError("回收站不可用")
+    volume = lambda item: os.path.splitdrive(item["path"])[0].lower() + os.sep
+    roots = {volume(item) for item in selected}
+    if not permanent:
+        selected.sort(key=volume)
+    return _execute_items(iter(selected), plan["id"], roots, len(selected), None, permanent, stop,
+                          lambda message: None, protected, progress, "一键体检清理",
+                          recycle_batch=recycle_batch if not permanent else None)
+
+
+def _reviewed_item_status(item, policy, protected):
+    """Return a status and reason on rejection, or None if the item is valid."""
+    path = item["path"]
+    try:
+        st = os.lstat(path)
+        if link_like(path, st) or has_link_ancestor(path):
+            return "skipped", "路径已变为链接"
+        if item["kind"] != "empty-directory" and not stat.S_ISREG(st.st_mode):
+            return "skipped", "目标不再是普通文件"
+        if (policy.deletion_reason(path) if item["kind"] == "empty-directory" else policy.excluded(path)) or (protected and protected(path)):
+            return "skipped", "路径受保护或已加入排除"
+        if item["kind"] == "empty-directory":
+            if not stat.S_ISDIR(st.st_mode) or [st.st_dev, st.st_ino] != item["signature"][:2]:
+                return "skipped", "目录身份已变化"
+            with os.scandir(path) as entries:
+                if next(entries, None) is not None:
+                    return "skipped", "目录不为空，保留未勾选或新建内容"
+        elif signature(st) != item["signature"]:
+            return "skipped", "文件在预览后发生变化"
+    except FileNotFoundError:
+        return "skipped", "目标已不存在"
+    except OSError as exc:
+        return "failed", str(exc)
+    return None
+
+
+def _delete_reviewed_item(item, delete, permanent, validate):
+    rejected = validate(item)
+    if rejected:
+        return rejected
+    path = item["path"]
+    try:
+        if item["kind"] == "empty-directory":
+            os.rmdir(path)
+        elif delete is None:
+            # This backend is only used for confirmed, revalidated checkup files.
+            os.unlink(path)
+        else:
+            messages = []
+            def capture(message):
+                messages.append(str(message))
+                if len(messages) > 6:
+                    del messages[0]
+            if not delete(path, permanent, capture):
+                return "failed", "\n".join(messages[-3:]) or "删除未完成；文件可能被占用或权限不足。"
+            if os.path.lexists(path):
+                return "pending", "已安排重启删除，尚未释放空间"
+    except FileNotFoundError:
+        return "skipped", "目标已不存在"
+    except OSError as exc:
+        return "failed", str(exc)
+    return "deleted", ""
+
+
+def _reviewed_outcomes(items, delete, permanent, validate, stop, recycle_batch):
+    if recycle_batch is None:
+        for item in items:
+            if stop is not None and stop.is_set():
+                return
+            yield item, _delete_reviewed_item(item, delete, permanent, validate)
+        return
+
+    for _, volume_items in groupby(items, key=lambda item: os.path.splitdrive(item["path"])[0].lower()):
+        while stop is None or not stop.is_set():
+            batch = list(islice(volume_items, 128))
+            if not batch:
+                break
+            outcomes = recycle_batch(batch, validate, stop)
+            for item in batch:
+                yield item, outcomes[item["path"]]
+        if stop is not None and stop.is_set():
+            return
+
+
+def _execute_items(items, plan_id, roots, total, delete, permanent, stop, log, protected, progress, kind,
+                   recycle_batch=None):
     policy = Policy()
     free_before = {root: _volume_free(root) for root in roots}
     result = dict(plan_id=plan_id, started=time.time(), permanent=bool(permanent), success=0, failed=0,
@@ -621,59 +719,20 @@ def _execute_items(items, plan_id, roots, total, delete, permanent, stop, log, p
     try:
         last_progress = 0.0
         processed = 0
-        for index, item in enumerate(items):
-            if stop is not None and stop.is_set():
-                result["cancelled"] = True
-                break
+        def validate(item):
+            return _reviewed_item_status(item, active_policy() if delete is None else policy, protected)
+
+        outcomes = _reviewed_outcomes(items, delete, permanent, validate, stop, recycle_batch)
+        for index, (item, (status, reason)) in enumerate(outcomes):
             path = item["path"]
-            status, reason = "skipped", ""
-            try:
-                st = os.lstat(path)
-                if link_like(path, st) or has_link_ancestor(path):
-                    reason = "路径已变为链接"
-                elif policy.deletion_reason(path) or (protected and protected(path)):
-                    reason = "路径受保护或已加入排除"
-                elif item["kind"] == "empty-directory":
-                    if [st.st_dev, st.st_ino] != item["signature"][:2]:
-                        reason = "目录身份已变化"
-                    elif os.listdir(path):
-                        reason = "目录不为空，保留未勾选或新建内容"
-                    else:
-                        os.rmdir(path)
-                        status = "deleted"
-                elif signature(st) != item["signature"]:
-                    reason = "文件在预览后发生变化"
-                elif not stat.S_ISREG(st.st_mode):
-                    reason = "目标不再是普通文件"
-                else:
-                    # The shared deletion gate rechecks exclusions immediately.
-                    messages = []
-                    def capture(message):
-                        messages.append(str(message))
-                        if len(messages)>6:
-                            del messages[0]
-                    ok = delete(path, permanent, capture)
-                    status = "deleted" if ok and not os.path.lexists(path) else "pending" if ok else "failed"
-                    if not ok:
-                        reason = "\n".join(messages[-3:]) or "删除未完成；文件可能被占用或权限不足。"
-                if status == "deleted":
-                    result["success"] += 1
-                    # Hard links consume space until their final name is gone.
-                    if item.get("nlink", 1) <= 1:
-                        result["estimated_bytes"] += item["size"]
-                elif status == "pending":
-                    result["skipped"] += 1
-                    reason = "已安排重启删除，尚未释放空间"
-                elif status == "failed":
-                    result["failed"] += 1
-                else:
-                    result["skipped"] += 1
-            except FileNotFoundError:
-                reason = "目标已不存在"
-                result["skipped"] += 1
-            except OSError as exc:
-                status, reason = "failed", str(exc)
+            if status == "deleted":
+                result["success"] += 1
+                if item.get("nlink", 1) <= 1:
+                    result["estimated_bytes"] += item["size"]
+            elif status == "failed":
                 result["failed"] += 1
+            else:
+                result["skipped"] += 1
             result["items"].append(dict(path=path, rule=item["rule"], size=item["size"], status=status, reason=reason))
             if reason:
                 log(f"[{status}] {path}: {reason}")

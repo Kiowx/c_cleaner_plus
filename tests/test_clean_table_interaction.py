@@ -6,7 +6,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtTest import QTest
 
-import main
+from c_cleaner_plus import app as main
 
 
 class CleanTableInteractionTests(unittest.TestCase):

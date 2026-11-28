@@ -8,7 +8,7 @@ from pathlib import Path
 
 class FrozenDependencyTests(unittest.TestCase):
     def test_bundle_does_not_shadow_windows_icu_with_poppler_dlls(self):
-        spec = Path(__file__).resolve().parents[2] / "c_cleaner_plus.spec"
+        spec = Path(__file__).resolve().parents[2] / "packaging" / "c_cleaner_plus.spec"
         tree = ast.parse(spec.read_text(encoding="utf-8"))
         function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "should_keep")
         namespace = {"os": os, "re": re, "exclude_keywords": []}

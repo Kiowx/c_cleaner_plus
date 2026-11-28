@@ -1,4 +1,4 @@
-"""Qt views for the 0.8.4 maintenance services (kept separate from main.py)."""
+"""Qt views for the 0.8.5 maintenance services (kept separate from main.py)."""
 from __future__ import annotations
 
 import json
@@ -16,7 +16,7 @@ from qfluentwidgets import (ScrollArea, TitleLabel, BodyLabel, CaptionLabel, Pus
                            ComboBox, SpinBox, LineEdit, TextEdit, CheckBox, InfoBar, SegmentedWidget, isDarkTheme)
 from qfluentwidgets import TableView as QTableView, TreeWidget as QTreeWidget
 
-import cleaner_core as core
+from . import cleaner_core as core
 
 
 def stamp(value):
@@ -176,7 +176,8 @@ class PreviewDialog(QDialog):
     loaded = Signal(object, str)
     scanProgress = Signal(int)
 
-    def __init__(self, rules, host, parent=None, title="清理预览", plan=None, read_only=False):
+    def __init__(self, rules, host, parent=None, title="清理预览", plan=None, read_only=False,
+                 *, choose_cleanup_mode=False):
         super().__init__(parent)
         self.host, self.plan, self.read_only = host, None, read_only
         self.stop = threading.Event()
@@ -197,6 +198,15 @@ class PreviewDialog(QDialog):
         self.view, self.model = table(layout, [("rule", "命中规则", None), ("kind", "类型", None), ("size", "大小", size),
                                               ("mtime", "修改时间", stamp), ("path", "路径", None)], checkable=not read_only)
         attach_exclusion_menu(self.view, self.model, host)
+        if choose_cleanup_mode and not read_only:
+            mode_row = QHBoxLayout()
+            mode_row.addWidget(BodyLabel("清理方式"))
+            self.cleanup_mode = ComboBox()
+            self.cleanup_mode.addItems(["立即释放空间（永久删除）", "移入回收站"])
+            self.cleanup_mode.setCurrentIndex(0)
+            mode_row.addWidget(self.cleanup_mode)
+            mode_row.addStretch()
+            layout.addLayout(mode_row)
         if read_only:
             self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
             self.buttons.button(QDialogButtonBox.StandardButton.Close).setText("关闭")
@@ -220,6 +230,11 @@ class PreviewDialog(QDialog):
             self._loaded(plan, "")
         if parent is not None and hasattr(parent, "apply_language_to_widget"):
             parent.apply_language_to_widget(self)
+
+    @property
+    def permanent_cleanup(self) -> bool:
+        mode = getattr(self, "cleanup_mode", None)
+        return mode is not None and mode.currentIndex() == 0
 
     def _scan(self, rules):
         try:

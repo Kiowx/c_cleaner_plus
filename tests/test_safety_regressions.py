@@ -9,7 +9,7 @@ import types
 import unittest
 from unittest import mock
 
-import main
+from c_cleaner_plus import app as main
 
 
 class _FakeResponse(io.BytesIO):
@@ -1005,8 +1005,8 @@ class SafetyRegressionTests(unittest.TestCase):
         self.assertEqual(payload["version"], manifest["languages"]["en_us"]["version"])
 
     def test_windows_release_packages_installer_and_portable_bundle(self):
-        root = os.path.dirname(os.path.abspath(main.__file__))
-        with open(os.path.join(root, "c_cleaner_plus.spec"), "r", encoding="utf-8") as stream:
+        root = main.source_root_dir()
+        with open(os.path.join(root, "packaging", "c_cleaner_plus.spec"), "r", encoding="utf-8") as stream:
             spec = stream.read()
         with open(
             os.path.join(root, ".github", "workflows", "build.yml"),

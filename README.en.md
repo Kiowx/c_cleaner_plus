@@ -51,7 +51,7 @@ Built with **Python + PySide6 + Fluent Widgets**, it provides a GUI, administrat
 - Recommendation cards explain size, source, and impact, with actions to preview files, inspect folders, migrate data, or uninstall
 - Common caches are recommended; temporary files retain the latest 7 days, and downloaded installers older than 30 days require explicit selection
 - Rank software by cache, data, and installation size without adding overlapping paths twice
-- Review individual files before cleanup; file state is rechecked before deletion and files go to the recycle bin by default
+- Review individual files before cleanup. Reclaim Space Now is selected by default and asks for confirmation before permanent deletion. You can also move files to the Recycle Bin in batches
 - See cleanup outcomes and before/after free space, inspect failure details, retry failed files, and export reports
 
 The checkup covers known locations inside the selected drive or folder, with limits of 200000 files and 500000 filesystem entries.

@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.8.4"
+  #define AppVersion "0.8.5"
 #endif
 
 #define AppName "C Cleaner Plus"
@@ -23,7 +23,7 @@ DisableProgramGroupPage=yes
 AllowNoIcons=yes
 OutputDir=..\dist
 OutputBaseFilename=c_cleaner_plus-v{#AppVersion}-windows-x64-setup
-SetupIconFile=..\app.ico
+SetupIconFile=..\assets\app.ico
 UninstallDisplayIcon={app}\{#AppExeName}
 LicenseFile=..\LICENSE
 ArchitecturesAllowed=x64compatible

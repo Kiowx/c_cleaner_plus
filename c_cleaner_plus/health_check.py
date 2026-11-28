@@ -10,7 +10,7 @@ import time
 import uuid
 from collections import defaultdict
 
-import cleaner_core as core
+from . import cleaner_core as core
 
 
 # Only these built-in caches are recommended by default. Names from imported

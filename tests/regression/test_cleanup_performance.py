@@ -10,9 +10,9 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import cleaner_core as core
-import health_check as health
-import main
+from c_cleaner_plus import cleaner_core as core
+from c_cleaner_plus import health_check as health
+from c_cleaner_plus import app as main
 
 
 class IncrementalCleanupTests(unittest.TestCase):

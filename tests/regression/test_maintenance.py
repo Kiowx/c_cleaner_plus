@@ -275,7 +275,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(len(paths), len(set(paths)))
 
     def test_version_is_consistent(self):
-        self.assertEqual(main.CURRENT_VERSION, "0.8.5")
+        self.assertEqual(main.CURRENT_VERSION, "0.8.6")
         self.assertEqual(core.VERSION, main.CURRENT_VERSION)
 
     def test_cloud_language_updates_preserve_bundled_new_labels(self):
@@ -499,6 +499,129 @@ class MaintenanceWidgetTests(unittest.TestCase):
         start = next(b for b in page.findChildren(main.PrimaryPushButton) if b.text() == "开始清理")
         return page, preview, start
 
+    def _wait_clean(self, page):
+        page._active_worker.join(10)
+        self.assertFalse(page._active_worker.is_alive())
+        self.app.processEvents()
+        self.assertFalse(page._busy)
+
+    def test_sorted_estimates_and_selection_share_nested_bytes(self):
+        self.file("a", b"abc")
+        self.file("nested/b", b"de")
+        page, _, _ = self._clean_page([self.rule(path=self.data / "nested"), self.rule()])
+        page.cb_sort.setCurrentIndex(3)
+        model = page.tbl_model
+        with mock.patch.object(page, "reload_table", wraps=page.reload_table) as reload:
+            page.do_est_all()
+            self.assertEqual(model.index(0, 4).data(), "估算中…")
+            self._wait_clean(page)
+            reload.assert_called_once()
+        self.assertEqual([row.size for row in model._rows], [5, 2])
+        self.assertEqual(page._selected_bytes, 5)
+        model.set_all_checked(False, [0])
+        self.assertEqual(page._selected_bytes, 2)
+        page.cb_filter.setCurrentIndex(2)
+        self.assertEqual(page._visible, {1})
+        page.toggle_sel_all()
+        self.assertEqual(page._selected_bytes, 0)
+        self.assertFalse(page._visible)
+        page.cb_sort.setCurrentIndex(0)
+        self.assertFalse(any(row.checked for row in model._rows))
+
+    def test_threshold_estimates_unknown_rows_and_distinguishes_errors_from_zero(self):
+        self.file("large", b"x" * (1024**2 + 1))
+        self.file("empty", b"")
+        page, _, _ = self._clean_page([self.rule("file", self.data / name) for name in ("empty", "large", "bad")])
+        model = page.tbl_model
+        self.assertEqual(model.index(0, 4).data(), "未估算")
+        (self.data / "bad").mkdir()
+        with mock.patch.object(main.QInputDialog, "getInt", return_value=(1, True)):
+            page.cb_filter.setCurrentIndex(4)
+        self._wait_clean(page)
+        self.assertEqual(page._visible, {1})
+        self.assertEqual(model.index(0, 4).data(), "0 B")
+        self.assertEqual(model.index(2, 4).data(), "读取失败")
+        self.assertTrue(model.index(2, 4).data(main.Qt.ItemDataRole.ToolTipRole))
+
+    def test_single_cleanup_preserves_selection_and_refreshes_affected_estimates(self):
+        keep = self.file("keep", b"abc")
+        delete = self.file("delete")
+        single = list(self.rule("file", delete))
+        single[3] = False
+        page, _, _ = self._clean_page([self.rule(), single])
+        page.do_est_all()
+        self._wait_clean(page)
+        self.assertEqual(page._selected_bytes, 10)
+        with mock.patch.object(main, "MessageBox") as confirm:
+            confirm.return_value.exec.return_value = True
+            page.do_clean(single=page.tbl_model.row_at(1))
+            self._wait_clean(page)
+        self.assertTrue(keep.exists())
+        self.assertFalse(delete.exists())
+        self.assertEqual(page._checked, {0})
+        self.assertEqual(page._selected_bytes, 3)
+        self.assertEqual(page.tbl_model.row_at(1).size, 0)
+
+    def test_layout_restores_widths_direction_and_resets(self):
+        host = main.QWidget()
+        self.addCleanup(self.dispose, host)
+        host.global_settings = {}
+        host.save_global_settings = mock.Mock()
+        def create():
+            return main.CleanPage(main.Sig(), [self.rule()], threading.Event(), threading.Lock(), host)
+        page = create()
+        page.tbl.setColumnWidth(2, 333)
+        page._on_header_section_clicked(4)
+        page._on_header_section_clicked(4)
+        page._layout_timer.stop()
+        page._save_layout()
+        restored = create()
+        self.assertEqual(restored.tbl.columnWidth(2), 333)
+        self.assertEqual(restored.cb_sort.currentIndex(), 3)
+        self.assertEqual(restored._size_sort_order, main.Qt.SortOrder.AscendingOrder)
+        restored.reset_layout()
+        self.assertEqual(restored.cb_sort.currentIndex(), 0)
+        self.assertNotIn("clean_table_layout", host.global_settings)
+
+    def test_retry_only_refreshes_affected_directories_and_keeps_new_files(self):
+        locked = self.file("first/locked")
+        other = self.file("second/ok")
+        page, _, _ = self._clean_page([self.rule(path=locked.parent), self.rule(path=other.parent)])
+        log = []
+        page.sig.clean_log.connect(log.append)
+        unlink = os.unlink
+        def simulate_lock(path):
+            if Path(path) == locked:
+                raise PermissionError("locked")
+            unlink(path)
+        with (mock.patch.object(main, "MessageBox") as confirm,
+              mock.patch.object(core, "locking_applications", return_value=["Editor (PID 1234)"]) as apps,
+              mock.patch.object(core.os, "unlink", side_effect=simulate_lock)):
+            confirm.return_value.exec.return_value = True
+            page.do_clean()
+            self._wait_clean(page)
+        self.assertEqual(page._task_status, "部分完成")
+        apps.assert_called_once_with([core.canonical(str(locked))])
+        self.assertIn("Editor (PID 1234)", "\n".join(log))
+        self.assertFalse(page.retry_button.isHidden())
+        self.assertFalse(other.exists())
+        new = self.file("first/new")
+        class RetryPreview(PreviewDialog):
+            def exec(self):
+                main.QTimer.singleShot(0, self.accept)
+                return super().exec()
+        with (mock.patch.object(main, "MessageBox") as confirm,
+              mock.patch.object(main, "PreviewDialog", RetryPreview),
+              mock.patch.object(page, "_estimate_batches", wraps=page._estimate_batches) as refresh):
+            confirm.return_value.exec.return_value = True
+            page.retry_failed()
+            self._wait_clean(page)
+            self.assertEqual(set(refresh.call_args.args[0]), {core.canonical(str(locked.parent))})
+        self.assertTrue(new.exists())
+        self.assertFalse(locked.exists())
+        self.assertTrue(page.retry_button.isHidden())
+        self.assertEqual(page._task_status, "完成")
+
     def test_file_preview_button_is_read_only_and_never_executes(self):
         page, preview, _start = self._clean_page([list(self.rule())])
         with mock.patch.object(main, "PreviewDialog") as dialog, mock.patch.object(main, "start_page_worker") as worker, \
@@ -543,8 +666,11 @@ class MaintenanceWidgetTests(unittest.TestCase):
         with mock.patch.object(main.MainWindow, "_refresh_auto_start_state_async", new=lambda self: None):
             settings = window._ensure_lazy_page("pg_setting")
             self.assertFalse(settings.switch_preview.isChecked())
+            self.assertFalse(settings.switch_estimate.isChecked())
+            settings.switch_estimate.setChecked(True)
             settings.switch_preview.setChecked(True)
             saved = json.loads(Path(window.global_settings_path).read_text(encoding="utf-8"))
+            self.assertTrue(saved["estimate_on_startup"])
             self.assertTrue(saved["preview_before_cleanup"])
             settings.switch_preview.setChecked(False)
             saved = json.loads(Path(window.global_settings_path).read_text(encoding="utf-8"))

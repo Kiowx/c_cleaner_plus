@@ -106,6 +106,21 @@ class CleanTableInteractionTests(unittest.TestCase):
             header.resizeSection(column, 180 + column)
             self.assertEqual(header.sectionSize(column), 180 + column)
 
+    def test_size_column_fits_estimates_and_keeps_full_tooltip_when_narrowed(self):
+        page = main.CleanPage(main.Sig(), [], threading.Event(), threading.Lock())
+        self.addCleanup(page.close)
+        sizes = [round(572.07 * 1024**2), 1024**3 - 1, 1024**4 - 1, 1024**5 - 1]
+        page.tbl_model.set_rows(self.rows(len(sizes)))
+        for language in ("zh_cn", "en_us"):
+            page.language_code = language
+            page.apply_language_layout()
+            for row, size in enumerate(sizes):
+                page.tbl_model.update_size_for_src_idx(row, size)
+                index = page.tbl_model.index(row, 4)
+                self.assertGreaterEqual(page.tbl.columnWidth(4), page.tbl.sizeHintForIndex(index).width())
+            page.tbl.setColumnWidth(4, 60)
+            self.assertEqual(page.tbl_model.index(0, 4).data(main.Qt.ItemDataRole.ToolTipRole), "572.07 MB")
+
 
 if __name__ == "__main__":
     unittest.main()

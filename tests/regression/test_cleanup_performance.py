@@ -11,6 +11,7 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from c_cleaner_plus import cleaner_core as core
+from c_cleaner_plus import estimation
 from c_cleaner_plus import health_check as health
 from c_cleaner_plus import app as main
 
@@ -42,6 +43,73 @@ class IncrementalCleanupTests(unittest.TestCase):
         os.unlink(path)
         log("deleted " + path)
         return True
+
+    def test_shared_estimates_apply_conditions_without_double_counting(self):
+        self.file("top")
+        self.file("sub/old", 40)
+        self.file("sub/new")
+        self.file("sub/ignore.tmp", 40)
+        core.current_store().set("exclusions", ["*.tmp"])
+        child = self.rule(self.data / "sub")
+        rules = {"child": child, "root": self.rule(), "alias": self.rule()}
+        groups = estimation.group_rules(rules)
+        self.assertEqual(len(groups), 1)
+        conditions = {core.rule_id(child): {"min_age_days": 10}}
+        with mock.patch.object(os, "scandir", wraps=os.scandir) as scan:
+            result = estimation.estimate_group(rules, threading.Event(), conditions, core.Policy(), None)
+        self.assertEqual(scan.call_count, 2)
+        self.assertEqual(result.sizes, {"root": 12, "alias": 12, "child": 4})
+        self.assertEqual(result.buckets, {frozenset(rules): 4, frozenset(("root", "alias")): 8})
+
+    def test_regular_recycle_batches_validate_files_and_remove_empty_directories(self):
+        for index in range(260):
+            self.file(f"nested/{index}")
+        batches = []
+        def recycle(items, validate, stop):
+            batches.append(len(items))
+            for item in items:
+                self.assertEqual(item["kind"], "file")
+                self.assertIsNone(validate(item))
+                os.unlink(item["path"])
+            return {item["path"]: ("deleted", "") for item in items}
+        result = core.clean_rules([self.rule()], core.delete_reviewed_file, False, recycle_batch=recycle)
+        self.assertEqual(batches, [128, 128, 4])
+        self.assertEqual(result["files_deleted"], 260)
+        self.assertFalse((self.data / "nested").exists())
+
+    def test_retry_preserves_new_or_changed_files(self):
+        changed = self.file("changed")
+        self.file("retry")
+        result = core.clean_rules([self.rule()], lambda *args: False, True)
+        plan = core.failed_plan(result)
+        self.assertEqual(len(plan["items"]), 2)
+        changed.write_bytes(b"replacement")
+        new = self.file("new")
+        retry = core.execute_plan(plan, core.delete_reviewed_file, True)
+        self.assertEqual((retry["files_deleted"], retry["skipped"]), (1, 1))
+        self.assertEqual(changed.read_bytes(), b"replacement")
+        self.assertTrue(new.exists())
+
+    def test_file_rule_never_descends_into_replacement_directory(self):
+        child = self.file("replaced/child")
+        result = core.clean_rules([self.rule(child.parent, "file")], self.delete, True)
+        self.assertTrue(child.exists())
+        self.assertTrue(result["scan_errors"])
+
+    def test_cached_protection_allows_scanning_cache_but_never_deleting_its_root(self):
+        system = str(self.root / "Windows")
+        cache = os.path.join(system, "Temp")
+        unsafe = os.path.join(system, "System32", "file.dll")
+        with mock.patch.dict(os.environ, SystemRoot=system):
+            scanning = main.scan_protection()
+            deleting = main.scan_protection(deleting=True)
+            self.assertFalse(scanning(core.canonical(cache)))
+            self.assertTrue(deleting(cache))
+            self.assertTrue(deleting(unsafe))
+            inside = os.path.join(cache, "test.tmp")
+            self.assertFalse(deleting(inside))
+            with mock.patch.object(os.path, "realpath", return_value=unsafe):
+                self.assertTrue(deleting(inside))
 
     def test_cleanup_starts_before_later_rules_are_scanned(self):
         a = self.file("one/a")

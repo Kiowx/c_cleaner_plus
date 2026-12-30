@@ -1,4 +1,4 @@
-"""Qt views for the 0.8.5 maintenance services (kept separate from main.py)."""
+"""Qt views for the 0.8.6 maintenance services (kept separate from main.py)."""
 from __future__ import annotations
 
 import json
@@ -195,8 +195,12 @@ class PreviewDialog(QDialog):
             button(tools, "全不选", lambda: self.model.select_all(False))
         button(tools, "导出预览 JSON", self.export)
         layout.addLayout(tools)
-        self.view, self.model = table(layout, [("rule", "命中规则", None), ("kind", "类型", None), ("size", "大小", size),
-                                              ("mtime", "修改时间", stamp), ("path", "路径", None)], checkable=not read_only)
+        columns = [("rule", "命中规则", None), ("kind", "类型", None), ("size", "大小", size),
+                   ("mtime", "修改时间", stamp)]
+        if plan and "permanent" in plan:
+            columns.append(("reason", "失败原因", None))
+        columns.append(("path", "路径", None))
+        self.view, self.model = table(layout, columns, checkable=not read_only)
         attach_exclusion_menu(self.view, self.model, host)
         if choose_cleanup_mode and not read_only:
             mode_row = QHBoxLayout()
@@ -238,7 +242,8 @@ class PreviewDialog(QDialog):
 
     def _scan(self, rules):
         try:
-            plan = core.build_plan(rules, self.stop, self.host.is_protected_system_path, progress=self.scanProgress.emit)
+            protected = self.host.scan_protection() if hasattr(self.host, "scan_protection") else self.host.is_protected_system_path
+            plan = core.build_plan(rules, self.stop, protected, progress=self.scanProgress.emit)
             result, error = plan, ""
         except Exception as exc:
             result, error = None, str(exc)

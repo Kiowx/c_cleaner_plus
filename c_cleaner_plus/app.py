@@ -1,30 +1,30 @@
 # -*- coding: utf-8 -*-
 """
-C盘强力清理工具 v0.8.5
+C盘强力清理工具 v0.8.6
 PySide6 + PySide6-Fluent-Widgets (Fluent2 UI)
 包含：常规清理(支持拖拽排序与自定义规则)、大文件扫描、重复文件、空文件夹、无效快捷方式等
 """
 
 import os, sys, time, ctypes, threading, subprocess, queue, json, winreg, re, heapq, shutil
-from . import cleaner_core
+from . import cleaner_core, estimation
 from .maintenance_ui import PreviewDialog, ReviewPackDialog, MaintenancePage
 from .checkup_ui import CheckupPage, open_tool
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 from PySide6.QtCore import Qt, Signal, QObject, QPoint, QRect, QRectF, QMetaObject, Slot, QFileInfo, QSize, QTimer, QAbstractTableModel, QModelIndex, QEvent, QMimeData, QLocale
-from PySide6.QtGui import QFont, QIcon, QColor, QPainter, QDrag, QPixmap, QRegion, QTextCursor, QAction
+from PySide6.QtGui import QFont, QFontMetrics, QIcon, QColor, QPainter, QDrag, QPixmap, QRegion, QTextCursor, QAction
 from qfluentwidgets import isDarkTheme, themeColor, qconfig
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QAbstractItemView, QTableWidgetItem, QStyledItemDelegate,
     QTreeWidget, QTreeWidgetItem, QHeaderView,
-    QFileIconProvider, QFileDialog, QLabel, QSystemTrayIcon, QMenu
+    QFileIconProvider, QFileDialog, QLabel, QSystemTrayIcon, QMenu, QInputDialog, QSizePolicy
 )
 
 from qfluentwidgets import (
     FluentIcon as FIF,
-    setTheme, Theme, setThemeColor, setFontFamilies, setFont,
+    setTheme, Theme, setThemeColor, setFontFamilies, setFont, getFont,
     NavigationItemPosition, MSFluentWindow, NavigationInterface, NavigationBar,
     PushButton, PrimaryPushButton, ComboBox, SwitchButton,
     CheckBox, SpinBox, ProgressBar,
@@ -149,7 +149,7 @@ InfoBar = _RuntimeInfoBar(_FluentInfoBar)
 # ══════════════════════════════════════════════════════════
 #  版本与更新配置
 # ══════════════════════════════════════════════════════════
-CURRENT_VERSION = "0.8.5"
+CURRENT_VERSION = "0.8.6"
 UPDATE_JSON_URL = "https://gitee.com/kio0/c_cleaner_plus/raw/master/update.json"
 APP_SCHEDULED_TASK_PREFIX = "C盘强力清理工具 - "
 APP_AUTOSTART_TASK_NAME = "C盘强力清理工具 开机自启"
@@ -1244,14 +1244,14 @@ class CleanRulesTableView(TableView):
             model = self.model()
             if idx.isValid() and idx.column() == 0 and hasattr(model, "row_at"):
                 # Track the rule itself: numeric row positions change on sorting and reload.
-                anchor_row = next((row for row in range(model.rowCount())
-                                   if model.row_at(row) is self._range_anchor), None)
-                if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier
-                        and anchor_row is not None and not self.isRowHidden(anchor_row)):
-                    self._apply_shift_range_checkbox(anchor_row, idx.row(), self._range_anchor.checked)
-                    self._shift_range_pressed = True
-                    event.accept()
-                    return
+                if event.modifiers() & Qt.KeyboardModifier.ShiftModifier and self._range_anchor is not None:
+                    anchor_row = next((row for row in range(model.rowCount())
+                                       if model.row_at(row) is self._range_anchor), None)
+                    if anchor_row is not None and not self.isRowHidden(anchor_row):
+                        self._apply_shift_range_checkbox(anchor_row, idx.row(), self._range_anchor.checked)
+                        self._shift_range_pressed = True
+                        event.accept()
+                        return
                 self._range_anchor = model.row_at(idx.row())
             if idx.isValid() and idx.column() != 0 and self._drag_enabled:
                 self._press_pos = self._event_pos(event)
@@ -1653,63 +1653,62 @@ def dir_size(path, stop_flag=None):
     return dir_size_detailed(path, stop_flag=stop_flag).size
 
 def estimate_rule_size(entry, stop_flag=None):
-    import fnmatch
-
-    parsed = parse_rule_entry(entry)
-    if not parsed:
+    rule = parse_rule_entry(entry)
+    if not rule:
         return 0
-
-    nm, pa, tp, _, nt, _, pattern = parsed
-    _ = nm
-    if stop_flag is not None and stop_flag.is_set():
-        return 0
-
     store = cleaner_core.current_store()
-    condition = store.get("conditions", {}).get(cleaner_core.rule_id(parsed), {}) if store else {}
-    if any(condition.values()) or cleaner_core.active_policy().entries:
-        enabled_rule = tuple(parsed[:3]) + (True,) + tuple(parsed[4:])
-        plan = cleaner_core.build_plan([enabled_rule], stop_flag, is_protected_system_path)
-        return sum(item["size"] for item in plan["items"])
+    conditions = store.get("conditions", {}) if store else {}
+    result = estimation.estimate_group({0: rule}, stop_flag or threading.Event(), conditions,
+                                       cleaner_core.Policy(), scan_protection())
+    return result.sizes.get(0, 0) if result else 0
 
-    try:
-        if tp == "dir":
-            target = expand_env(pa)
-            return dir_size(target, stop_flag=stop_flag) if os.path.isdir(target) else 0
-        if tp == "glob":
-            target = expand_env(pa)
-            if not os.path.isdir(target):
-                return 0
-            rule_pattern = normalize_rule_pattern(tp, pattern, nt)
-            rule_pattern_lower = rule_pattern.lower()
-            total = 0
-            try:
-                entries = os.scandir(target)
-            except (OSError, ValueError):
-                return 0
-            try:
-                for entry in entries:
-                    if stop_flag is not None and stop_flag.is_set():
-                        break
-                    try:
-                        if not entry.is_file(follow_symlinks=False):
-                            continue
-                        if fnmatch.fnmatch(entry.name.lower(), rule_pattern_lower):
-                            total += entry.stat(follow_symlinks=False).st_size
-                    except OSError:
-                        continue
-            finally:
-                try:
-                    entries.close()
-                except Exception:
-                    pass
-            return total
-        if tp == "file":
-            target = expand_env(pa)
-            return safe_getsize(target) if os.path.isfile(target) else 0
-    except Exception as e:
-        log_sampled_background_error("规则估算", e)
-        return 0
-    return 0
+
+def scan_protection(*, deleting=False):
+    # CandidateScan rejects reparse points, so enumeration can use normalized
+    # names and one root snapshot. Deletion independently verifies live paths.
+    exact, protected = _protected_system_paths()
+    caches, files = _allowed_protected_cleanup_paths()
+    protected_prefixes = tuple(root + os.sep for root in protected)
+    cache_prefixes = tuple(root + os.sep for root in caches)
+
+    def blocked(path):
+        if path in exact or not os.path.splitdrive(path)[1].strip("\\/"):
+            return True
+        return (path.startswith(protected_prefixes) and path not in files and
+                (deleting or path not in caches) and not path.startswith(cache_prefixes))
+
+    if not deleting:
+        return blocked
+
+    def live_check(path):
+        # Keep checking both the supplied path and its current resolution.
+        # Only the lists of system roots and approved caches are task-local.
+        try:
+            original = _normalize_safety_path(path)
+            resolved = _normalize_safety_path(os.path.realpath(path))
+            return not original or not resolved or blocked(original) or blocked(resolved)
+        except (OSError, ValueError):
+            return True
+    return live_check
+
+
+def estimate_drive_limits(groups):
+    limits = {}
+    cached = _load_scan_cache()
+    for root in groups:
+        drive = os.path.splitdrive(root)[0].upper()
+        if drive in limits:
+            continue
+        if not re.fullmatch(r"[A-Z]:", drive):
+            limits[drive] = 2
+            continue
+        disk = cached.get(drive[0], {})
+        media = disk.get("dtype") if isinstance(disk, dict) else None
+        if media not in ("SSD", "HDD"):
+            media = estimation.storage_type(drive)
+        limits[drive] = {"SSD": 8, "HDD": 2}.get(media, 4)
+    return limits
+
 
 def _normalize_safety_path(path):
     raw = str(path or "").strip()
@@ -3256,7 +3255,7 @@ def walk_files_threaded(roots, excl, workers, stop_event=None, ext_filter=None, 
     return res_files, res_dirs
 
 class Sig(QObject):
-    log=Signal(str); prog=Signal(int,int); est=Signal(int, object)
+    log=Signal(str); prog=Signal(int,int)
     big_clr=Signal(); done=Signal(str); big_add_batch=Signal(object)
     clean_log=Signal(str); clean_prog=Signal(int,int); clean_done=Signal(str)
     big_log=Signal(str)
@@ -5222,8 +5221,17 @@ class CleanRuleRow:
     note: str
     is_custom: bool
     pattern: str
-    size: int = 0
+    size: int | None = None
     duplicate_count: int = 1
+    estimate_status: str = ""
+    estimate_error: str = ""
+
+    @property
+    def key(self):
+        return make_rule_key(self.name, self.path, self.type, self.pattern)
+
+    def as_rule(self, checked=True):
+        return (self.name, self.path, self.type, checked, self.note, self.is_custom, self.pattern)
 
 
 class CleanRulesTableModel(QAbstractTableModel):
@@ -5267,10 +5275,12 @@ class CleanRulesTableModel(QAbstractTableModel):
             row.pattern
         )
 
-    @staticmethod
-    def _size_text(row):
-        size_val = int(row.size or 0)
-        return human_size(size_val) if size_val > 0 else ""
+    def _size_text(self, row):
+        if row.estimate_status:
+            return self._tr(row.estimate_status)
+        if row.size is None:
+            return self._tr("未估算")
+        return human_size(row.size) if row.size else "0 B"
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid():
@@ -5308,6 +5318,8 @@ class CleanRulesTableModel(QAbstractTableModel):
                 return duplicate_tip + self._tr(row.note)
             if col == 1:
                 return duplicate_tip + self._display_name(row)
+            if col == 4:
+                return row.estimate_error or self._size_text(row)
 
         if role == Qt.ItemDataRole.UserRole:
             return row
@@ -6538,6 +6550,7 @@ def load_runtime_targets_and_settings():
     global_settings = {
         "auto_save": True,
         "preview_before_cleanup": False,
+        "estimate_on_startup": False,
         "language_mode": "auto",
         "update_channel": "stable",
         "protect_builtin_rules": True,
@@ -10117,6 +10130,12 @@ class SettingPage(ScrollArea):
         self.switch_preview.setChecked(self.main_win.global_settings.get("preview_before_cleanup", False))
         self.switch_preview.checkedChanged.connect(self._on_preview_changed)
 
+        self.switch_estimate = SwitchButton()
+        self.switch_estimate.setOnText("开启")
+        self.switch_estimate.setOffText("关闭")
+        self.switch_estimate.setChecked(self.main_win.global_settings.get("estimate_on_startup", False))
+        self.switch_estimate.checkedChanged.connect(self._on_estimate_changed)
+
         self.switch_protect_builtin = SwitchButton()
         self.switch_protect_builtin.setOnText("开启"); self.switch_protect_builtin.setOffText("关闭")
         self.switch_protect_builtin.setChecked(self.main_win.global_settings.get("protect_builtin_rules", True))
@@ -10222,6 +10241,10 @@ class SettingPage(ScrollArea):
                 "清理前预览",
                 "默认关闭，直接按所选规则清理；开启后先生成文件清单供逐项确认。文件预览按钮始终可用。",
                 self.switch_preview
+            ),
+            self._make_setting_row(
+                FIF.UNIT, "启动后自动估算",
+                "启动后在后台估算已勾选的常规清理项目，可随时停止。", self.switch_estimate
             ),
             self._make_setting_row(
                 FIF.SETTING,
@@ -10454,6 +10477,10 @@ class SettingPage(ScrollArea):
         self.main_win.global_settings["preview_before_cleanup"] = is_checked
         self.main_win.save_global_settings()
 
+    def _on_estimate_changed(self, is_checked):
+        self.main_win.global_settings["estimate_on_startup"] = is_checked
+        self.main_win.save_global_settings()
+
     def _on_protect_builtin_changed(self, is_checked):
         self.main_win.global_settings["protect_builtin_rules"] = is_checked
         self.main_win.save_global_settings()
@@ -10604,10 +10631,8 @@ class SettingPage(ScrollArea):
                     self.main_win.builtin_rule_keys = {make_rule_key(t[0], t[1], t[2], t[6]) for t in defaults}
 
                 if hasattr(self.main_win, "pg_clean"):
-                    self.main_win.pg_clean.estimated_sizes.clear()
-                
-                # 重绘常规清理表格
-                self.main_win.pg_clean.reload_table()
+                    self.main_win.pg_clean.clear_estimates()
+                    self.main_win.pg_clean.reset_layout(sync=False)
                 
                 # 删除本地保存的配置文件
                 if os.path.exists(self.main_win.config_path):
@@ -10673,9 +10698,27 @@ def start_page_worker(page, target, args=(), before_start=None,
     return worker
 
 class CleanPage(ScrollArea):
+    estimates_ready = Signal(object)
+    cleanup_ready = Signal(object)
+
     def __init__(self, sig, targets, stop, targets_lock, parent=None):
         super().__init__(parent); self.sig=sig; self.targets=targets; self.stop=stop; self._targets_lock=targets_lock
         self.estimated_sizes = {}
+        self._errors = {}
+        self._estimating = set()
+        self._buckets = {}
+        self._buckets_by_key = defaultdict(set)
+        self._failed_plan = None
+        self._refresh_groups = {}
+        self._busy = False
+        self._manual_widths = None
+        self._layout_timer = QTimer(self)
+        self._layout_timer.setSingleShot(True)
+        self._layout_timer.setInterval(350)
+        self._layout_timer.timeout.connect(self._save_layout)
+        self.estimates_ready.connect(self._apply_estimates)
+        self.cleanup_ready.connect(self._cleanup_finished)
+        self.sig.clean_done.connect(self._task_finished)
         self._size_sort_order = Qt.SortOrder.DescendingOrder
         self.view=QWidget(); self.setWidget(self.view); self.setWidgetResizable(True); self.setObjectName("cleanPage"); self.enableTransparentBackground()
         v=QVBoxLayout(self.view); v.setContentsMargins(28,12,28,20); v.setSpacing(8)
@@ -10694,16 +10737,29 @@ class CleanPage(ScrollArea):
         search_row = QHBoxLayout()
         self.search_input = SearchLineEdit()
         self.search_input.setPlaceholderText("搜索规则名称、路径或说明...")
-        self.search_input.setFixedWidth(320)
+        self.search_input.setMinimumWidth(135)
+        self.search_input.setMaximumWidth(320)
         self.search_input.textChanged.connect(self._filter_rules)
-        search_row.addWidget(self.search_input)
-        search_row.addSpacing(10)
+        search_row.addWidget(self.search_input, 2)
         self.cb_sort = ComboBox()
         self.cb_sort.addItems(["默认顺序", "按名称", "按路径", "按大小"])
-        self.cb_sort.setFixedWidth(180 if getattr(parent, "language_code", "zh_cn") == "en_us" else 120)
+        self.cb_sort.setFixedWidth(135 if getattr(parent, "language_code", "zh_cn") == "en_us" else 120)
+        layout = self._saved_layout()
+        mode = layout.get("sort", 0)
+        if isinstance(mode, int) and 0 <= mode < self.cb_sort.count():
+            self.cb_sort.setCurrentIndex(mode)
+        if layout.get("ascending") is True:
+            self._size_sort_order = Qt.SortOrder.AscendingOrder
         self.cb_sort.currentIndexChanged.connect(self._on_sort_mode_changed)
         search_row.addWidget(self.cb_sort)
-        search_row.addStretch()
+        self.cb_filter = ComboBox()
+        self.cb_filter.addItems(["全部项目", "有可清理内容", "仅已勾选", "自定义规则", "大于指定大小…"])
+        self.cb_filter.setFixedWidth(148)
+        self._threshold_mb = 100
+        self._filter_mode = 0
+        self.cb_filter.currentIndexChanged.connect(self._filter_changed)
+        search_row.addWidget(self.cb_filter)
+        search_row.addStretch(1)
         for icon, label, sections in ((FIF.FILTER, "排除与条件", [1, 2]), (FIF.HISTORY, "历史", [0])):
             search_row.addWidget(make_settings_button(
                 icon, label, lambda ids=sections: open_tool(self.window(), sys.modules[__name__], ids)))
@@ -10739,14 +10795,18 @@ class CleanPage(ScrollArea):
         header.setSectionsClickable(True)
         header.setSortIndicatorShown(False)
         header.sectionClicked.connect(self._on_header_section_clicked)
+        header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        header.customContextMenuRequested.connect(self._header_menu)
         self.apply_language_layout()
+        header.sectionResized.connect(self._width_changed)
+        self.tbl.viewport().installEventFilter(self)
         setFont(self.tbl, 12, QFont.Weight.Normal)
         setFont(self.tbl.horizontalHeader(), 12, QFont.Weight.DemiBold)
         self.tbl.verticalHeader().setDefaultSectionSize(38)
         self.tbl.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tbl.customContextMenuRequested.connect(self._show_context_menu)
         self.tbl_model.dataChanged.connect(self._on_model_data_changed)
-        self.reload_table()
+        self.tbl_model.rowsMoved.connect(self._rows_moved)
         v.addWidget(self.tbl, 1)
 
         br=QHBoxLayout(); br.setSpacing(8)
@@ -10754,13 +10814,23 @@ class CleanPage(ScrollArea):
         b_est_all=PushButton(FIF.SEARCH,"全部估算"); b_est_all.setFixedHeight(30); b_est_all.clicked.connect(self.do_est_all); br.addWidget(b_est_all)
         self.btn_sel_all = PushButton(FIF.ACCEPT, "全选"); self.btn_sel_all.setFixedHeight(30)
         self.btn_sel_all.clicked.connect(self.toggle_sel_all); br.addWidget(self.btn_sel_all)
-        br.addStretch()
+        self.selection_label = CaptionLabel()
+        self.selection_label.installEventFilter(self)
+        self.selection_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.selection_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        br.addWidget(self.selection_label, 1)
+        self.retry_button = TransparentToolButton(FIF.SYNC)
+        self.retry_button.setToolTip("重试失败项")
+        self.retry_button.clicked.connect(self.retry_failed)
+        self.retry_button.hide()
+        br.addWidget(self.retry_button)
         preview_button = PushButton(FIF.SEARCH, "文件预览"); preview_button.setFixedHeight(30); preview_button.clicked.connect(self.do_preview); br.addWidget(preview_button)
         bc=PrimaryPushButton(FIF.DELETE,"开始清理"); bc.setFixedHeight(30); bc.clicked.connect(self.do_clean); br.addWidget(bc)
         bs=PushButton(FIF.CANCEL,"停止"); bs.setFixedHeight(30); bs.clicked.connect(lambda:self.stop.set()); br.addWidget(bs); v.addLayout(br)
 
         self.footer = PageFooterWidget()
         v.addWidget(self.footer)
+        self.reload_table()
 
     @property
     def pb(self): return self.footer.pb
@@ -10769,15 +10839,86 @@ class CleanPage(ScrollArea):
     @property
     def log(self): return self.footer.log
 
-    def apply_language_layout(self):
-        if not hasattr(self, "tbl") or self.tbl is None:
+    def _saved_layout(self):
+        layout = getattr(self.window(), "global_settings", {}).get("clean_table_layout")
+        return layout if isinstance(layout, dict) else {}
+
+    def _layout_changed(self):
+        if not getattr(self, "_applying_layout", False):
+            self._layout_timer.start()
+
+    def _width_changed(self):
+        if not self._applying_layout:
+            self._manual_widths = [self.tbl.columnWidth(i) for i in range(5)]
+            self._layout_changed()
+
+    def _save_layout(self):
+        host = self.window()
+        if not hasattr(host, "save_global_settings"):
             return
+        host.global_settings["clean_table_layout"] = {
+            "widths": self._manual_widths,
+            "sort": self.cb_sort.currentIndex(),
+            "ascending": self._size_sort_order == Qt.SortOrder.AscendingOrder,
+        }
+        host.save_global_settings()
+
+    def _header_menu(self, pos):
+        header = self.tbl.horizontalHeader()
+        menu = RoundMenu(parent=header)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        reset = Action(FIF.SYNC, _runtime_tr(self, "恢复默认布局"))
+        reset.triggered.connect(lambda: self.reset_layout())
+        menu.addAction(reset)
+        menu.exec(header.mapToGlobal(pos), ani=False, aniType=MenuAnimationType.NONE)
+
+    def reset_layout(self, sync=True):
+        if sync:
+            self._sync()
+        self._layout_timer.stop()
+        self._manual_widths = None
+        host = self.window()
+        getattr(host, "global_settings", {}).pop("clean_table_layout", None)
+        self.cb_sort.blockSignals(True)
+        self.cb_sort.setCurrentIndex(0)
+        self.cb_sort.blockSignals(False)
+        self._size_sort_order = Qt.SortOrder.DescendingOrder
+        self.apply_language_layout()
+        self.reload_table()
+        if hasattr(host, "save_global_settings"):
+            host.save_global_settings()
+
+    def apply_language_layout(self):
         is_english = getattr(self.window(), "language_code", "zh_cn") == "en_us"
-        self.tbl.setColumnWidth(0, 44)
-        self.tbl.setColumnWidth(1, 230 if is_english else 150)
-        self.tbl.setColumnWidth(2, 360 if is_english else 380)
-        self.tbl.setColumnWidth(3, 360 if is_english else 330)
-        self.tbl.setColumnWidth(4, 95)
+        # Fluent paints cells with a 13px font, 16px padding on each side
+        # and Qt's text margins. Reserve space before estimates arrive.
+        metrics = QFontMetrics(getFont(13), self.tbl)
+        text_width = max(metrics.horizontalAdvance(f"1024.00 {unit}") for unit in ("KB", "MB", "GB", "TB"))
+        size_width = max(95, text_width + 40)
+        widths = self._manual_widths or self._saved_layout().get("widths")
+        if isinstance(widths, list) and len(widths) == 5 and all(type(w) is int and 16 <= w <= 4096 for w in widths):
+            widths = list(widths)
+            widths[4] = max(size_width, widths[4])
+            self._manual_widths = widths
+        else:
+            name_width = 200 if is_english else 150
+            available = max(330, self.tbl.viewport().width() - 44 - name_width - size_width - 10)
+            path_width = round(available * .56)
+            widths = [44, name_width, path_width, available - path_width, size_width]
+        self._applying_layout = True
+        try:
+            for col, width in enumerate(widths):
+                self.tbl.setColumnWidth(col, width)
+        finally:
+            self._applying_layout = False
+        if hasattr(self, "selection_label"):
+            self._show_selection()
+
+    def clear_estimates(self):
+        self.estimated_sizes.clear()
+        self._errors.clear()
+        self._buckets.clear()
+        self._buckets_by_key.clear()
 
     def _prune_estimated_sizes(self):
         with self._targets_lock:
@@ -10786,9 +10927,30 @@ class CleanPage(ScrollArea):
                 for entry in self.targets
                 if entry
             }
-        stale_keys = [key for key in list(self.estimated_sizes.keys()) if key not in valid_keys]
-        for key in stale_keys:
-            self.estimated_sizes.pop(key, None)
+        stale = (self.estimated_sizes.keys() | self._errors.keys()) - valid_keys
+        if stale:
+            for key in stale:
+                self.estimated_sizes.pop(key, None)
+                self._errors.pop(key, None)
+            kept = Counter()
+            for keys, size in self._buckets.items():
+                if keys - stale:
+                    kept[keys - stale] += size
+            self._buckets = kept
+            self._index_buckets()
+
+    def _index_buckets(self):
+        self._buckets_by_key.clear()
+        for keys in self._buckets:
+            for key in keys:
+                self._buckets_by_key[key].add(keys)
+
+    def _estimate_status(self, key):
+        if key in self._estimating:
+            return "估算中…"
+        if key in self._errors:
+            return "部分统计" if self.estimated_sizes.get(key) else "读取失败"
+        return ""
 
     def reload_table(self):
         self._prune_estimated_sizes()
@@ -10801,7 +10963,7 @@ class CleanPage(ScrollArea):
         rows = []
         for src_idx, entry in display_entries:
             nm, pa, tp, en, nt, is_c, pattern = parse_rule_entry(entry)
-            size_val = self.estimated_sizes.get(self._rule_cache_key(entry), 0)
+            cache_key = self._rule_cache_key(entry)
             duplicate_count = duplicate_counts.get(make_rule_target_key(entry), 1)
             rows.append(CleanRuleRow(
                 src_idx=src_idx,
@@ -10812,10 +10974,16 @@ class CleanPage(ScrollArea):
                 note=nt,
                 is_custom=is_c,
                 pattern=normalize_rule_pattern(tp, pattern, nt),
-                size=size_val,
+                size=self.estimated_sizes.get(cache_key),
+                estimate_status=self._estimate_status(cache_key),
+                estimate_error=self._errors.get(cache_key, ""),
                 duplicate_count=duplicate_count,
             ))
         self.tbl_model.set_rows(rows)
+        self._display_mode = self.cb_sort.currentIndex()
+        self._row_indices = defaultdict(list)
+        for index, row in enumerate(rows):
+            self._row_indices[row.key].append(index)
         self._apply_sort_state()
         self._filter_rules(self.search_input.text())
 
@@ -10840,9 +11008,11 @@ class CleanPage(ScrollArea):
         return items
 
     def _on_sort_mode_changed(self, _):
+        self._sync()
         if self.cb_sort.currentIndex() == 3:
             self._size_sort_order = Qt.SortOrder.DescendingOrder
         self.reload_table()
+        self._layout_changed()
 
     def _on_header_section_clicked(self, section):
         if section != 4:
@@ -10860,9 +11030,10 @@ class CleanPage(ScrollArea):
         self.cb_sort.setCurrentIndex(3)
         self.cb_sort.blockSignals(False)
         self.reload_table()
+        self._layout_changed()
 
     def _apply_sort_state(self):
-        is_default = self.cb_sort.currentIndex() == 0
+        is_default = self.cb_sort.currentIndex() == 0 and not self._busy
         self.tbl.setDragEnabled(is_default)
         self.tbl_model.set_drag_enabled(is_default)
         header = self.tbl.horizontalHeader()
@@ -10872,52 +11043,149 @@ class CleanPage(ScrollArea):
         else:
             header.setSortIndicatorShown(False)
 
+    def _filter_changed(self, mode):
+        if mode == 4:
+            limit, accepted = QInputDialog.getInt(
+                self, _runtime_tr(self, "按大小筛选"), _runtime_tr(self, "大于（MB）"),
+                self._threshold_mb, 0, 2_147_483_647)
+            if not accepted:
+                self.cb_filter.blockSignals(True)
+                self.cb_filter.setCurrentIndex(self._filter_mode)
+                self.cb_filter.blockSignals(False)
+                return
+            self._threshold_mb = limit
+            self.cb_filter.setItemText(4, f"> {limit} MB")
+        self._filter_mode = mode
+        self._filter_rules(self.search_input.text())
+        if mode in (1, 4) and not self._busy:
+            self._start_estimate(checked_only=False, missing_only=True)
+
+    def _matches_filter(self, row, query):
+        if self._filter_mode in (1, 4):
+            limit = self._threshold_mb * 1024**2 if self._filter_mode == 4 else 0
+            if (row.size or 0) <= limit:
+                return False
+        if self._filter_mode == 2 and not row.checked:
+            return False
+        if self._filter_mode == 3 and not row.is_custom:
+            return False
+        return not query or any(query in cell.lower() for cell in (
+            self.tbl_model._display_name(row), self.tbl_model._display_path(row), str(row.note or "")))
+
     def _filter_rules(self, text):
-        query = str(text or "").strip().lower()
-        for row in range(self.tbl_model.rowCount()):
-            item = self.tbl_model.row_at(row)
-            if item is None:
-                self.tbl.setRowHidden(row, True)
-                continue
-            cells = [
-                str(self.tbl_model._display_name(item)).lower(),
-                str(self.tbl_model._display_path(item)).lower(),
-                str(item.note).lower(),
-            ]
-            matched = (not query) or any(query in cell for cell in cells)
-            self.tbl.setRowHidden(row, not matched)
-        self._sync_select_all_button()
+        query = text.strip().lower()
+        self._visible = set()
+        self._checked = set()
+        self._checked_keys = Counter()
+        for index, row in enumerate(self.tbl_model._rows):
+            visible = self._matches_filter(row, query)
+            if visible:
+                self._visible.add(index)
+            if self.tbl.isRowHidden(index) == visible:
+                self.tbl.setRowHidden(index, not visible)
+            if row.checked:
+                self._checked.add(index)
+                self._checked_keys[row.key] += 1
+        self._visible_checked = len(self._checked & self._visible)
+        self._recount_bytes()
+        self._show_selection()
+
+    def _recount_bytes(self):
+        self._selected_bytes = sum(size for keys, size in self._buckets.items()
+                                   if any(key in self._checked_keys for key in keys))
+        self._unknown = sum(count for key, count in self._checked_keys.items()
+                            if key not in self.estimated_sizes or key in self._errors or key in self._estimating)
+
+    def _show_selection(self):
+        all_checked = bool(self._visible) and len(self._visible) == self._visible_checked
+        label = _runtime_tr(self, "取消全选" if all_checked else "全选")
+        if self.btn_sel_all.text() != label:
+            self.btn_sel_all.setText(label)
+            self.btn_sel_all.setIcon(FIF.CLOSE if all_checked else FIF.ACCEPT)
+        count = len(self._checked)
+        text = _runtime_tr(self, "已选 {count} 项").format(count=count)
+        if self._unknown < count:
+            text += " · " + _runtime_tr(self, "预计可清理 {size}").format(size=human_size(self._selected_bytes))
+        if self._unknown:
+            text += " · " + _runtime_tr(self, "{count} 项待确认").format(count=self._unknown)
+        hidden = count - self._visible_checked
+        if hidden:
+            text += " · " + _runtime_tr(self, "含隐藏 {count} 项").format(count=hidden)
+        self.selection_label.setToolTip(text)
+        self._fit_selection()
+
+    def _fit_selection(self):
+        label = self.selection_label
+        text = label.toolTip()
+        if label.fontMetrics().horizontalAdvance(text) > label.width():
+            text = _runtime_tr(self, "已选 {count} 项").format(count=len(self._checked))
+            if len(self._checked) > self._unknown:
+                text += " · ≈ " + human_size(self._selected_bytes)
+        label.setText(label.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, label.width()))
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Resize and hasattr(self, "selection_label"):
+            if watched is self.selection_label:
+                self._fit_selection()
+            elif watched is self.tbl.viewport() and not self._manual_widths:
+                self.apply_language_layout()
+        return super().eventFilter(watched, event)
 
     def toggle_sel_all(self):
-        rows = [r for r in range(self.tbl_model.rowCount()) if not self.tbl.isRowHidden(r)]
-        if not rows:
-            return
-        new_state = not self.tbl_model.all_checked(rows)
-        self.tbl_model.set_all_checked(new_state, rows)
-        self._sync_select_all_button()
-        self._sync()
-
-    def _sync_select_all_button(self):
-        if not hasattr(self, "btn_sel_all") or self.btn_sel_all is None:
-            return
-        rows = [r for r in range(self.tbl_model.rowCount()) if not self.tbl.isRowHidden(r)]
-        if not rows:
-            self.btn_sel_all.setText("全选")
-            self.btn_sel_all.setIcon(FIF.ACCEPT)
-            return
-        if self.tbl_model.all_checked(rows):
-            self.btn_sel_all.setText("取消全选")
-            self.btn_sel_all.setIcon(FIF.CLOSE)
-        else:
-            self.btn_sel_all.setText("全选")
-            self.btn_sel_all.setIcon(FIF.ACCEPT)
+        if self._visible:
+            self.tbl_model.set_all_checked(len(self._visible) != self._visible_checked, self._visible)
 
     def _on_model_data_changed(self, top_left, bottom_right, roles):
-        if not roles or Qt.ItemDataRole.CheckStateRole in roles:
-            self._sync_select_all_button()
+        if roles and Qt.ItemDataRole.CheckStateRole not in roles:
+            return
+        # Touch only the changed range. Shared bytes count once, even for
+        # coincident rules or a parent and its child selected together.
+        for index in range(top_left.row(), bottom_right.row() + 1):
+            row = self.tbl_model.row_at(index)
+            if row.checked == (index in self._checked):
+                continue
+            with self._targets_lock:
+                if row.src_idx < len(self.targets):
+                    self.targets[row.src_idx] = row.as_rule(row.checked)
+            key = row.key
+            delta = 1 if row.checked else -1
+            self._visible_checked += delta if index in self._visible else 0
+            if key not in self.estimated_sizes or key in self._errors or key in self._estimating:
+                self._unknown += delta
+            if row.checked:
+                self._checked.add(index)
+            else:
+                self._checked.remove(index)
+            if not row.checked:
+                self._checked_keys[key] -= 1
+                if not self._checked_keys[key]:
+                    del self._checked_keys[key]
+            for keys in self._buckets_by_key.get(key, ()):
+                if not any(owner in self._checked_keys for owner in keys):
+                    self._selected_bytes += delta * self._buckets[keys]
+            if row.checked:
+                self._checked_keys[key] += 1
+            if self._filter_mode == 2:
+                visible = self._matches_filter(row, self.search_input.text().strip().lower())
+                if visible != (index in self._visible):
+                    self.tbl.setRowHidden(index, not visible)
+                    if visible:
+                        self._visible.add(index)
+                        self._visible_checked += 1
+                    else:
+                        self._visible.discard(index)
+        self._show_selection()
+
+    def _rows_moved(self):
+        self._sync()
+        self._row_indices.clear()
+        for index, row in enumerate(self.tbl_model._rows):
+            row.src_idx = index
+            self._row_indices[row.key].append(index)
+        self._filter_rules(self.search_input.text())
 
     def _sync(self):
-        mode = self.cb_sort.currentIndex() if hasattr(self, "cb_sort") else 0
+        mode = self._display_mode
         synced = self.tbl_model.sync_targets(mode)
         with self._targets_lock:
             if mode == 0 and synced:
@@ -11156,16 +11424,93 @@ class CleanPage(ScrollArea):
             InfoBar.error("导入失败", f"文件读取错误: {e}", parent=self.window())
             return False
 
-    def apply_estimate(self, idx, size_val):
-        with self._targets_lock:
-            if not (0 <= idx < len(self.targets)):
-                return
-            entry = self.targets[idx]
-        self.estimated_sizes[self._rule_cache_key(entry)] = size_val
-        if hasattr(self, "cb_sort") and self.cb_sort.currentIndex() == 3:
+    def _estimate_groups(self, requested):
+        # Re-estimate cached overlaps together so a later checkbox change never
+        # combines two incompatible snapshots of the same directory.
+        rules = {row.key: row.as_rule() for row in self.tbl_model._rows
+                 if row.key in requested or row.key in self.estimated_sizes or row.key in self._errors}
+        return {root: group for root, group in estimation.group_rules(rules).items()
+                if not requested.isdisjoint(group)}
+
+    def _update_size_cells(self, keys):
+        size_filter = self._filter_mode in (1, 4)
+        query = self.search_input.text().strip().lower()
+        for key in keys:
+            for index in self._row_indices.get(key, ()):
+                row = self.tbl_model.row_at(index)
+                row.size = self.estimated_sizes.get(key)
+                row.estimate_status = self._estimate_status(key)
+                row.estimate_error = self._errors.get(key, "")
+                cell = self.tbl_model.index(index, 4)
+                self.tbl_model.dataChanged.emit(cell, cell, [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole])
+                if size_filter:
+                    visible = self._matches_filter(row, query)
+                    if visible != (index in self._visible):
+                        self.tbl.setRowHidden(index, not visible)
+                        if visible:
+                            self._visible.add(index)
+                        else:
+                            self._visible.discard(index)
+                        if row.checked:
+                            self._visible_checked += 1 if visible else -1
+        self._recount_bytes()
+        self._show_selection()
+
+    def _begin_estimates(self, groups):
+        self._estimating = {key for group in groups.values() for key in group}
+        for key in self._estimating:
+            self.estimated_sizes.pop(key, None)
+            self._errors.pop(key, None)
+            for bucket in self._buckets_by_key.pop(key, ()):
+                self._buckets.pop(bucket, None)
+        self._update_size_cells(self._estimating)
+
+    def _apply_estimates(self, results):
+        changed = set()
+        for result in results:
+            keys = (result.sizes.keys() | result.errors.keys()) & self._row_indices.keys()
+            for key in keys:
+                if key in result.sizes:
+                    self.estimated_sizes[key] = result.sizes[key]
+                if key in result.errors:
+                    self._errors[key] = result.errors[key]
+            for bucket, size in result.buckets.items():
+                bucket = bucket & keys
+                if bucket:
+                    self._buckets[bucket] = self._buckets.get(bucket, 0) + size
+                    for key in bucket:
+                        self._buckets_by_key[key].add(bucket)
+            changed.update(keys)
+        self._estimating.difference_update(changed)
+        self._update_size_cells(changed)
+
+    def _task_started(self):
+        self._busy = True
+        self._task_status = "完成"
+        self._task_pack = dict(getattr(self.window(), "language_pack", None) or {})
+        self.retry_button.setEnabled(False)
+        self._apply_sort_state()
+
+    def _task_text(self, text, **values):
+        return self._task_pack.get(text, text).format(**values)
+
+    def _task_finished(self, message):
+        self._busy = False
+        self.retry_button.setEnabled(True)
+        remaining, self._estimating = self._estimating, set()
+        if self.cb_sort.currentIndex() == 3:
+            self._sync()
             self.reload_table()
-            return
-        self.tbl_model.update_size_for_src_idx(idx, size_val)
+        else:
+            self._update_size_cells(remaining)
+            self._apply_sort_state()
+
+    def _task_running(self):
+        active = getattr(self, "_active_worker", None)
+        if self._busy or (active is not None and active.is_alive()):
+            InfoBar.warning("任务进行中", "请等待当前清理或估算任务完成", parent=self.window())
+            return True
+        return False
 
     def do_import_rules(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -11183,71 +11528,64 @@ class CleanPage(ScrollArea):
     def do_est_all(self):
         self._start_estimate(checked_only=False)
 
-    def _start_estimate(self, checked_only=True):
-        self.tbl.setDragEnabled(False)
-        self.tbl_model.set_drag_enabled(False)
-        self._sync()
-        start_page_worker(self, self._est_w, args=(checked_only,))
-        
-    def _est_w(self, checked_only=True):
-        t0 = time.time()
-        with self._targets_lock:
-            its=[
-                (i, t)
-                for i, t in enumerate(self.targets)
-                if parse_rule_entry(t) and ((not checked_only) or parse_rule_entry(t)[3])
-            ]
-        if not its:
-            msg = "估算失败：未勾选任何项目" if checked_only else "估算失败：没有可估算的规则"
-            self.sig.clean_done.emit(msg)
+    def _start_estimate(self, checked_only=True, single=None, automatic=False, missing_only=False):
+        if automatic and (self._busy or self.stop.is_set() or self.estimated_sizes):
+            return
+        if self._task_running():
+            return
+        requested = ({single.key} if single else
+                     {row.key for row in self.tbl_model._rows if row.checked or not checked_only})
+        if missing_only:
+            requested.difference_update(self.estimated_sizes, self._errors)
+            if not requested:
+                return
+        groups = self._estimate_groups(requested)
+        if not groups:
+            if not automatic:
+                InfoBar.warning("提示", "估算失败：未勾选任何项目" if checked_only else "估算失败：没有可估算的规则",
+                                parent=self.window())
             return
 
-        job_queue = queue.Queue()
-        result_queue = queue.Queue()
-        worker_count = min(max(1, len(its)), 8)
+        def prepare():
+            self._task_started()
+            self._begin_estimates(groups)
 
-        for item in its:
-            job_queue.put(item)
+        start_page_worker(self, self._est_w, args=(groups, checked_only), before_start=prepare)
 
-        # 估算主要是文件系统 IO，这里并行多个规则能明显缩短总耗时
-        def _worker():
-            while not self.stop.is_set():
-                try:
-                    idx, entry = job_queue.get_nowait()
-                except queue.Empty:
-                    return
-                try:
-                    size = estimate_rule_size(entry, stop_flag=self.stop)
-                    result_queue.put((idx, size))
-                finally:
-                    job_queue.task_done()
+    def _estimate_batches(self, groups):
+        total = sum(map(len, groups.values()))
+        completed = 0
+        errors = 0
+        pending = []
+        last_flush = time.monotonic()
+        self.sig.clean_prog.emit(0, total)
+        for result in estimation.scan_groups(groups, self.stop, scan_protection(), estimate_drive_limits(groups)):
+            pending.append(result)
+            completed += len(result.sizes.keys() | result.errors.keys())
+            errors += len(result.errors)
+            if time.monotonic() - last_flush >= .1:
+                self.estimates_ready.emit(pending)
+                self.sig.clean_prog.emit(completed, total)
+                pending = []
+                last_flush = time.monotonic()
+        if pending:
+            self.estimates_ready.emit(pending)
+            self.sig.clean_prog.emit(completed, total)
+        return errors
 
-        workers = []
-        for _ in range(worker_count):
-            t = threading.Thread(target=_worker, daemon=True)
-            t.start()
-            workers.append(t)
-
-        self.sig.clean_prog.emit(0,len(its))
-        done_count = 0
-        while done_count < len(its):
-            if self.stop.is_set():
-                for t in workers:
-                    t.join(timeout=0.1)
-                self.sig.clean_done.emit(f"估算已取消，耗时 {time.time()-t0:.1f} 秒")
-                return
-            try:
-                idx, size = result_queue.get(timeout=0.1)
-            except queue.Empty:
-                continue
-            done_count += 1
-            self.sig.est.emit(idx, size)
-            self.sig.clean_prog.emit(done_count, len(its))
-
-        for t in workers:
-            t.join(timeout=0.1)
-        done_label = "估算完成" if checked_only else "全部估算完成"
-        self.sig.clean_done.emit(f"{done_label}，耗时 {time.time()-t0:.1f} 秒")
+    def _est_w(self, groups, checked_only):
+        start = time.monotonic()
+        errors = self._estimate_batches(groups)
+        label = self._task_text("估算完成" if checked_only else "全部估算完成")
+        if self.stop.is_set():
+            self._task_status = "已取消"
+            label = self._task_text("估算已取消")
+        elif errors:
+            self._task_status = "部分完成"
+        if errors:
+            label += self._task_text("，{count} 项读取不完整", count=errors)
+        self.sig.clean_done.emit(self._task_text("{label}，耗时 {elapsed:.1f} 秒", label=label,
+                                                elapsed=time.monotonic() - start))
 
     def _selected_rules(self):
         self._sync()
@@ -11258,25 +11596,24 @@ class CleanPage(ScrollArea):
         selected_rules, _ = self._dedupe_rule_targets(selected_rules)
         return selected_rules
 
-    def do_preview(self):
-        active = getattr(self, "_active_worker", None)
-        if active is not None and active.is_alive():
-            InfoBar.warning("任务进行中", "请等待当前清理或估算任务完成", parent=self.window())
+    def do_preview(self, *, single=None):
+        if self._task_running():
             return
-        selected_rules = self._selected_rules()
+        selected_rules = [single.as_rule()] if single else self._selected_rules()
         if not selected_rules:
             InfoBar.warning("提示", "请先勾选需要预览的清理规则", parent=self.window())
             return
         PreviewDialog(selected_rules, sys.modules[__name__], self.window(), "文件预览", read_only=True).exec()
 
-    def do_clean(self):
-        active = getattr(self, "_active_worker", None)
-        if active is not None and active.is_alive():
-            InfoBar.warning("任务进行中", "请等待当前清理或估算任务完成", parent=self.window())
+    def do_clean(self, *, single=None):
+        if self._task_running():
             return
-        self.tbl.setDragEnabled(False)
-        self.tbl_model.set_drag_enabled(False)
-        selected_rules = self._selected_rules()
+        selected_rules = [single.as_rule()] if single else self._selected_rules()
+        hidden = len(self._checked) - self._visible_checked
+        if not single and hidden:
+            text = _runtime_tr(self, "已勾选的项目中有 {count} 项被筛选隐藏。是否一起清理？").format(count=hidden)
+            if not MessageBox("确认清理范围", text, self.window()).exec():
+                return
 
         risky_lines = []
         for entry in selected_rules:
@@ -11310,16 +11647,68 @@ class CleanPage(ScrollArea):
             if not accepted:
                 self._apply_sort_state()
                 return
-        if self.chk_perm.isChecked():
-            if not MessageBox("确认", "当前为强力模式，删除后无法恢复继续？", self.window()).exec():
-                self._apply_sort_state()
+        if plan is not None and not any(item.get("selected") for item in plan["items"]):
+            return
+        if self.chk_perm.isChecked() and not self._confirm_permanent(single):
+            return
+        if single and not self.chk_perm.isChecked() and plan is None:
+            text = _runtime_tr(self, "仅将「{name}」中的可清理文件移入回收站？").format(name=single.name)
+            if not MessageBox("确认", text, self.window()).exec():
                 return
         permanent_delete = self.chk_perm.isChecked()
         create_restore_point = self.chk_rst.isChecked()
+        self._refresh_groups = self._estimate_groups({self._rule_cache_key(rule) for rule in selected_rules})
         if plan is None:
-            start_page_worker(self, self._cln_w, args=(selected_rules, permanent_delete, create_restore_point))
+            start_page_worker(self, self._cln_w, args=(selected_rules, permanent_delete, create_restore_point),
+                              before_start=self._task_started)
         else:
-            start_page_worker(self, self._execute_reviewed_plan, args=(plan, permanent_delete, create_restore_point))
+            start_page_worker(self, self._execute_reviewed_plan, args=(plan, permanent_delete, create_restore_point),
+                              before_start=self._task_started)
+
+    def _confirm_permanent(self, single=None):
+        prompt = "将永久删除所选文件，删除后无法恢复。是否继续？"
+        if single:
+            prompt = _runtime_tr(self, "将永久删除「{name}」中的可清理文件，删除后无法恢复。是否继续？").format(name=single.name)
+        dialog = MessageBox("确认永久删除", prompt, self.window())
+        dialog.yesButton.setText(_runtime_tr(self, "永久删除"))
+        dialog.yesButton.setDefault(False)
+        dialog.cancelButton.setDefault(True)
+        dialog.cancelButton.setFocus()
+        return dialog.exec()
+
+    def retry_failed(self):
+        if not self._failed_plan or self._task_running():
+            return
+        plan = dict(self._failed_plan, items=[dict(item, selected=True) for item in self._failed_plan["items"]])
+        permanent = plan["permanent"]
+        title = _runtime_tr(self, "重试失败项") + " · " + _runtime_tr(self, "永久删除" if permanent else "移入回收站")
+        dialog = PreviewDialog([], sys.modules[__name__], self.window(), title, plan=plan)
+        try:
+            if not dialog.exec() or not any(item.get("selected") for item in plan["items"]):
+                return
+        finally:
+            dialog.deleteLater()
+        if permanent and not self._confirm_permanent():
+            return
+        # Only refresh rules covering retried paths, even if the original
+        # cleanup also included other, much larger directories.
+        ancestors = set()
+        for item in plan["items"]:
+            if item.get("selected"):
+                path = os.path.normcase(item["path"])
+                while path and path not in ancestors:
+                    ancestors.add(path)
+                    path = os.path.dirname(path)
+        self._refresh_groups = self._estimate_groups({
+            row.key for row in self.tbl_model._rows if cleaner_core.canonical(row.path) in ancestors
+        })
+        start_page_worker(self, self._execute_reviewed_plan, args=(plan, permanent, self.chk_rst.isChecked()),
+                          before_start=self._task_started)
+
+    def _cleanup_finished(self, plan):
+        self._failed_plan = plan if plan["items"] else None
+        self.retry_button.setVisible(bool(self._failed_plan))
+        self._begin_estimates(self._refresh_groups)
 
     def _cln_w(self, selected_rules, permanent_delete, create_restore_point):
         self._execute_cleanup(selected_rules, permanent_delete, create_restore_point, reviewed=False)
@@ -11354,18 +11743,48 @@ class CleanPage(ScrollArea):
                 self._try_rst(create_restore_point)
                 self.sig.clean_prog.emit(0, len(payload["items"]) if reviewed else 0)
                 execute = cleaner_core.execute_plan if reviewed else cleaner_core.clean_rules
-                result = execute(payload, delete_path, permanent_delete, self.stop,
-                                 queue_log, is_protected_system_path, self.sig.clean_prog.emit)
+                options = {} if reviewed else {"scan_protected": scan_protection()}
+                result = execute(payload, cleaner_core.delete_reviewed_file, permanent_delete, self.stop,
+                                 queue_log, scan_protection(deleting=True), self.sig.clean_prog.emit,
+                                 recycle_batch=recycle_reviewed_batch, **options)
             flush_logs(True)
-            label = "已取消" if result['cancelled'] else "部分完成" if result.get('state') == 'partial' else "完成"
-            message = (f"清理{label}：成功 {result['success']}，"
-                       f"失败 {result['failed']}，跳过 {result['skipped']}，"
-                       f"已处理逻辑体积 {human_size(result['estimated_bytes'])}，"
-                       f"磁盘可用空间变化 {human_size(result['free_delta'])}")
+            retry = cleaner_core.failed_plan(result)
+            if reviewed and "permanent" in payload:
+                processed = {item["path"] for item in result["items"] if item["reason"] != "清理已停止"}
+                retry["items"].extend(item for item in payload["items"] if item["path"] not in processed)
+            self.cleanup_ready.emit(retry)
+            incomplete = result.get("state") == "partial" or result["failed"]
+            label = "已取消" if result["cancelled"] else "部分完成" if incomplete else "完成"
+            self._task_status = label
+            tr = self._task_text
+            elapsed = result["finished"] - result["started"]
+            delta = result["free_delta"]
+            space = tr("可用空间增加 {size}" if delta >= 0 else "可用空间减少 {size}", size=human_size(abs(delta)))
+            if not result["free_before"] or any(result["free_before"][drive] is None or result["free_after"][drive] is None
+                                                for drive in result["free_before"]):
+                space = tr("可用空间变化未知")
+            message = tr("清理{label}：{action} {files} 个文件，失败 {failed}，跳过 {skipped}，{space}，耗时 {elapsed:.1f} 秒",
+                         label=tr(label), action=tr("删除" if permanent_delete else "移入回收站"),
+                         files=result["files_deleted"], failed=result["failed"], skipped=result["skipped"],
+                         space=space, elapsed=elapsed)
+            self.sig.clean_log.emit(tr("已处理逻辑体积 {size}", size=human_size(result["estimated_bytes"])))
+            if retry["items"] and not self.stop.is_set():
+                files = [item["path"] for item in retry["items"] if item["kind"] == "file"]
+                apps = cleaner_core.locking_applications(files)
+                if apps:
+                    self.sig.clean_log.emit(tr("占用程序：{apps}", apps=", ".join(apps)))
+                self.sig.clean_log.emit(tr("解决占用或权限问题后，可点击重试图标，或右键选择「重试失败项」。"))
+            if self._refresh_groups and not self.stop.is_set():
+                try:
+                    if self._estimate_batches(self._refresh_groups):
+                        self.sig.clean_log.emit(tr("部分项目未能刷新，请稍后重新估算。"))
+                except Exception as exc:
+                    self.sig.clean_log.emit(tr("刷新估算失败：{error}", error=format_exception_text(exc)))
             self.sig.clean_done.emit(message)
         except Exception as e:
             flush_logs(True)
-            self.sig.clean_done.emit(f"清理失败: {format_exception_text(e)}")
+            self._task_status = "失败"
+            self.sig.clean_done.emit(self._task_text("清理失败：{error}", error=format_exception_text(e)))
 
     def _dedupe_rule_targets(self, rules):
         deduped = []
@@ -11393,6 +11812,20 @@ class CleanPage(ScrollArea):
         ex = bool(n) and os.path.exists(n)
         m = RoundMenu(parent=self)
         m.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+
+        for icon, text, callback in (
+            (FIF.UNIT, "估算此项", lambda: self._start_estimate(single=row)),
+            (FIF.SEARCH, "预览此项", lambda: self.do_preview(single=row)),
+            (FIF.DELETE, "清理此项", lambda: self.do_clean(single=row)),
+            (FIF.SYNC, "重试失败项", self.retry_failed),
+        ):
+            if text == "重试失败项" and not self._failed_plan:
+                continue
+            action = Action(icon, _runtime_tr(self, text))
+            action.triggered.connect(callback)
+            action.setEnabled(not self._busy)
+            m.addAction(action)
+        m.addSeparator()
 
         def _copy_path():
             QApplication.clipboard().setText(raw)
@@ -13515,6 +13948,7 @@ class MainWindow(MSFluentWindow):
         self.global_settings = {
             "auto_save": True,
             "preview_before_cleanup": False,
+            "estimate_on_startup": False,
             "auto_start": False,
             "tray_enabled": False,
             "tray_start_hidden": False,
@@ -13650,6 +14084,9 @@ class MainWindow(MSFluentWindow):
 
         self._init_nav(); self._init_win(); self._init_tray(); self._conn()
         self.apply_language()
+        if self.global_settings.get("estimate_on_startup", False):
+            QTimer.singleShot(500, self.pg_clean, lambda: self.pg_clean._start_estimate(automatic=True)
+                              if not self._is_shutting_down() else None)
         QTimer.singleShot(2000, lambda: None if self._is_shutting_down() else self.check_updates(manual=False))
         if self.global_settings.get("tray_enabled", False) and self.global_settings.get("tray_start_hidden", False):
             QTimer.singleShot(250, lambda: None if self._is_shutting_down() else self._apply_initial_tray_state())
@@ -14244,6 +14681,9 @@ class MainWindow(MSFluentWindow):
             InfoBar.warning("任务进行中", "正在停止扫描或等待系统维护完成，请稍后退出", parent=self)
             event.ignore()
             return
+        if self.pg_clean._layout_timer.isActive():
+            self.pg_clean._layout_timer.stop()
+            self.pg_clean._save_layout()
         self._prepare_shutdown()
         self._save_before_exit()
         super().closeEvent(event)
@@ -14846,7 +15286,6 @@ class MainWindow(MSFluentWindow):
         self.sig.clean_log.connect(lambda t: self._page_log(self.pg_clean, t))
         self.sig.clean_prog.connect(lambda v, m: self._page_prog(self.pg_clean, v, m))
         self.sig.clean_done.connect(self._clean_done)
-        self.sig.est.connect(self._est)
 
         self.sig.big_log.connect(lambda t: self._page_log(self.pg_big, t))
         self.sig.big_clr.connect(self._reset_big_results)
@@ -15046,13 +15485,6 @@ class MainWindow(MSFluentWindow):
             pct = int(v * 100 / max(1, m))
             page.footer.set_status(f"{v} / {m}", pct)
 
-    def _est(self, idx, val):
-        try:
-            safe_val = max(0, int(val))
-        except Exception:
-            safe_val = 0
-        self.pg_clean.apply_estimate(idx, safe_val)
-
     def _big_prog(self, v, m):
         if m <= 0:
             self.pg_big.pb.setRange(0, 0)
@@ -15083,14 +15515,16 @@ class MainWindow(MSFluentWindow):
     def _finish_page(self, page, msg, title="完成"):
         page.pb.setRange(0, 100)
         page.pb.setValue(0)
-        page.sl.setText("完成")
-        append_capped_log(page.log, f"[{self._ts()}] [完成] {msg}")
-        InfoBar.success(title, msg, orient=Qt.Orientation.Horizontal, isClosable=True, position=InfoBarPosition.TOP, duration=4000, parent=self)
+        status = self.tr_text(title)
+        page.sl.setText(status)
+        append_capped_log(page.log, f"[{self._ts()}] [{status}] {msg}")
+        notify = InfoBar.error if title == "失败" else InfoBar.success if title == "完成" else InfoBar.warning
+        notify(status, msg, orient=Qt.Orientation.Horizontal, isClosable=True, position=InfoBarPosition.TOP, duration=4000, parent=self)
         self._request_memory_trim(force=True)
 
     def _clean_done(self, msg):
-        self.pg_clean._apply_sort_state()
-        self._finish_page(self.pg_clean, msg)
+        title = "失败" if msg.startswith("任务失败:") else getattr(self.pg_clean, "_task_status", "完成")
+        self._finish_page(self.pg_clean, msg, title)
 
     def _uninst_done(self, msg):
         self._flush_uninstall_rows()

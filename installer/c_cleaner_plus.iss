@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.8.5"
+  #define AppVersion "0.8.6"
 #endif
 
 #define AppName "C Cleaner Plus"

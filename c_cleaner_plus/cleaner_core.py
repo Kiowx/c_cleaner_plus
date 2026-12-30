@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Callable
 from itertools import groupby, islice
 
-VERSION = "0.8.5"
+VERSION = "0.8.6"
 _store: Store | None = None
 _local = threading.local()
 _policy_cache = None
@@ -248,6 +248,8 @@ class Policy:
         self.patterns = [os.path.normcase(os.path.expandvars(p)).replace("/", "\\") for p in self.entries if any(c in p for c in "*?[")]
 
     def excluded(self, path: str) -> bool:
+        if not self.entries:
+            return False
         target = canonical(path)
         if any(within(target, root) for root in self.paths):
             return True
@@ -408,8 +410,9 @@ class CandidateScan:
     directory metadata across overlapping rules; direct cleanup stays lazy.
     """
     def __init__(self, rules, stop=None, protected=None, max_items=None,
-                 condition_overrides=None, policy=None, cache=False, progress=None):
+                 condition_overrides=None, policy=None, cache=False, progress=None, estimate_only=False):
         self.rules = rules
+        self.estimate_only = estimate_only
         self.stop, self.protected = stop, protected
         self.max_items, self.policy = max_items, policy or Policy()
         self.conditions = condition_overrides if condition_overrides is not None else (_store.get("conditions", {}) if _store else {})
@@ -445,11 +448,13 @@ class CandidateScan:
             entries = [] if self.cache is not None else None
             def iterate():
                 for entry in stream:
-                    entry_path = canonical(entry.path)
+                    # The root is already absolute and expanded. A literal %VAR%
+                    # in a descendant filename must never redirect a cleanup.
+                    entry_path = os.path.normcase(entry.path)
                     st = entry.stat(follow_symlinks=False)
                     # Windows DirEntry.stat omits file IDs/link counts. Use one
                     # lstat for evidence that can be compared before deletion.
-                    if not st.st_ino:
+                    if not st.st_ino and not self.estimate_only:
                         st = os.lstat(entry_path)
                     value = (entry_path, st)
                     if entries is not None:
@@ -459,11 +464,17 @@ class CandidateScan:
                     self.cache[path] = entries
             return iterate(), stream
         try:
-            root_stat = os.lstat(root)
+            try:
+                root_stat = os.lstat(root)
+            except FileNotFoundError:
+                return
             if link_like(root, root_stat) or has_link_ancestor(root):
                 self.plan["omitted"] += 1
                 return
             if kind == "file":
+                if not stat.S_ISREG(root_stat.st_mode):
+                    self.error(f"{root}: 目标不是普通文件")
+                    return
                 iterator = iter([(root, root_stat)])
                 frames.append((iterator, None, None, None, False))
             else:
@@ -520,10 +531,8 @@ class CandidateScan:
             pattern = str(rule[6] if len(rule) > 6 and rule[6] else "*")
             latest = []
             try:
-                if not os.path.lexists(root):
-                    continue
                 for path, st, directory in self.walk(root, kind, pattern):
-                    if directory and any(cond.values()):
+                    if directory and (self.estimate_only or any(cond.values())):
                         continue
                     if not directory and cond["keep_latest"]:
                         latest.append((path, st))
@@ -556,6 +565,8 @@ class CandidateScan:
                 (cond["min_age_days"] and self.plan["created"] - st.st_mtime < cond["min_age_days"] * 86400)):
             self.plan["omitted"] += 1
             return None
+        if self.estimate_only:
+            return path, st.st_size
         self.seen.add(path)
         return dict(path=path, rule=name, kind="empty-directory" if directory else "file", size=0 if directory else st.st_size,
                     mtime=st.st_mtime, signature=signature(st), selected=True, nlink=st.st_nlink)
@@ -569,13 +580,15 @@ def build_plan(rules: list, stop: threading.Event | None = None, protected: Call
     return scan.plan
 
 
-def clean_rules(rules, delete, permanent, stop=None, log=lambda message: None, protected=None, progress=None):
+def clean_rules(rules, delete, permanent, stop=None, log=lambda message: None, protected=None, progress=None,
+                *, recycle_batch=None, scan_protected=None):
     """Delete confirmed rules incrementally, without constructing a preview."""
     if not callable(delete):
         raise TypeError("delete must be callable")
-    scan = CandidateScan(rules, stop, protected)
+    scan = CandidateScan(rules, stop, scan_protected or protected)
     roots = {os.path.splitdrive(canonical(str(rule[1])))[0] + os.sep for rule in rules if len(rule) >= 5 and rule[3]}
-    result = _execute_items(iter(scan), scan.plan["id"], roots, 0, delete, permanent, stop, log, protected, progress, "常规清理")
+    result = _execute_items(iter(scan), scan.plan["id"], roots, 0, delete, permanent, stop, log, protected, progress,
+                            "常规清理", recycle_batch=None if permanent else recycle_batch)
     result["scan_errors"] = scan.plan["errors"]
     result["omitted"] = scan.plan["omitted"]
     result["scan_complete"] = scan.plan["complete"] and not result["cancelled"]
@@ -602,7 +615,7 @@ def free_change(root: str, before) -> int:
 
 
 def execute_plan(plan: dict, delete: Callable, permanent: bool, stop=None, log=lambda s: None,
-                 protected=None, progress=None, kind="常规清理") -> dict:
+                 protected=None, progress=None, kind="常规清理", *, recycle_batch=None) -> dict:
     if not callable(delete):
         raise TypeError("delete must be callable")
     if not plan.get("complete"):
@@ -610,7 +623,8 @@ def execute_plan(plan: dict, delete: Callable, permanent: bool, stop=None, log=l
     selected = [dict(item) for item in plan["items"] if item.get("selected")]
     selected.sort(key=lambda item: (item["kind"] != "file", -len(item["path"]) if item["kind"] != "file" else 0))
     roots = {os.path.splitdrive(item["path"])[0] + os.sep for item in selected}
-    return _execute_items(iter(selected), plan["id"], roots, len(selected), delete, permanent, stop, log, protected, progress, kind)
+    return _execute_items(iter(selected), plan["id"], roots, len(selected), delete, permanent, stop, log, protected,
+                          progress, kind, recycle_batch=None if permanent else recycle_batch)
 
 
 def execute_checkup_plan(plan: dict, permanent: bool, stop, protected, progress=None, recycle_batch=None) -> dict:
@@ -626,7 +640,7 @@ def execute_checkup_plan(plan: dict, permanent: bool, stop, protected, progress=
     roots = {volume(item) for item in selected}
     if not permanent:
         selected.sort(key=volume)
-    return _execute_items(iter(selected), plan["id"], roots, len(selected), None, permanent, stop,
+    return _execute_items(iter(selected), plan["id"], roots, len(selected), delete_reviewed_file, permanent, stop,
                           lambda message: None, protected, progress, "一键体检清理",
                           recycle_batch=recycle_batch if not permanent else None)
 
@@ -657,6 +671,14 @@ def _reviewed_item_status(item, policy, protected):
     return None
 
 
+def delete_reviewed_file(path, permanent, log):
+    """File-only backend for regular cleanup. Locked files remain available for retry."""
+    if not permanent:
+        raise OSError("未启用回收站批处理，已保留该文件")
+    os.unlink(path)
+    return True
+
+
 def _delete_reviewed_item(item, delete, permanent, validate):
     rejected = validate(item)
     if rejected:
@@ -665,9 +687,8 @@ def _delete_reviewed_item(item, delete, permanent, validate):
     try:
         if item["kind"] == "empty-directory":
             os.rmdir(path)
-        elif delete is None:
-            # This backend is only used for confirmed, revalidated checkup files.
-            os.unlink(path)
+        elif delete is delete_reviewed_file:
+            delete(path, permanent, None)
         else:
             messages = []
             def capture(message):
@@ -693,24 +714,31 @@ def _reviewed_outcomes(items, delete, permanent, validate, stop, recycle_batch):
             yield item, _delete_reviewed_item(item, delete, permanent, validate)
         return
 
+    # Only regular files go to the Shell. Directories are checked after their
+    # children and removed with rmdir only if still empty.
     for _, volume_items in groupby(items, key=lambda item: os.path.splitdrive(item["path"])[0].lower()):
         while stop is None or not stop.is_set():
             batch = list(islice(volume_items, 128))
-            if not batch:
+            if not batch or (stop is not None and stop.is_set()):
                 break
-            outcomes = recycle_batch(batch, validate, stop)
-            for item in batch:
+            files = [item for item in batch if item["kind"] == "file"]
+            outcomes = recycle_batch(files, validate, stop) if files else {}
+            for item in files:
                 yield item, outcomes[item["path"]]
+            for item in batch:
+                if stop is not None and stop.is_set():
+                    return
+                if item["kind"] == "empty-directory":
+                    yield item, _delete_reviewed_item(item, delete, permanent, validate)
         if stop is not None and stop.is_set():
             return
 
 
 def _execute_items(items, plan_id, roots, total, delete, permanent, stop, log, protected, progress, kind,
                    recycle_batch=None):
-    policy = Policy()
     free_before = {root: _volume_free(root) for root in roots}
     result = dict(plan_id=plan_id, started=time.time(), permanent=bool(permanent), success=0, failed=0,
-                  skipped=0, estimated_bytes=0, items=[], cancelled=False)
+                  skipped=0, estimated_bytes=0, files_deleted=0, items=[], cancelled=False)
     # Reserve the journal before the first side effect. Retain a crash marker.
     store = _store
     journal_id = store.record(kind, dict(result, state="running")) if store else None
@@ -720,20 +748,26 @@ def _execute_items(items, plan_id, roots, total, delete, permanent, stop, log, p
         last_progress = 0.0
         processed = 0
         def validate(item):
-            return _reviewed_item_status(item, active_policy() if delete is None else policy, protected)
+            return _reviewed_item_status(item, active_policy(), protected)
 
         outcomes = _reviewed_outcomes(items, delete, permanent, validate, stop, recycle_batch)
         for index, (item, (status, reason)) in enumerate(outcomes):
             path = item["path"]
             if status == "deleted":
                 result["success"] += 1
+                if item["kind"] == "file":
+                    result["files_deleted"] += 1
                 if item.get("nlink", 1) <= 1:
                     result["estimated_bytes"] += item["size"]
             elif status == "failed":
                 result["failed"] += 1
             else:
                 result["skipped"] += 1
-            result["items"].append(dict(path=path, rule=item["rule"], size=item["size"], status=status, reason=reason))
+            record = dict(path=path, rule=item["rule"], size=item["size"], status=status, reason=reason)
+            if status == "failed":
+                # Retain the original identity for retry even in streaming mode.
+                record.update({key: item[key] for key in ("kind", "signature", "mtime", "nlink") if key in item})
+            result["items"].append(record)
             if reason:
                 log(f"[{status}] {path}: {reason}")
             processed = index + 1
@@ -759,6 +793,57 @@ def _execute_items(items, plan_id, roots, total, delete, permanent, stop, log, p
             with store.connect() as db:
                 db.execute("UPDATE history SET payload=? WHERE id=?", (json.dumps(result, ensure_ascii=False), journal_id))
     return result
+
+
+def failed_plan(result: dict) -> dict:
+    """Re-use only recorded failures, including their pre-deletion signatures."""
+    items = [dict(item, selected=True) for item in result["items"]
+             if item["status"] == "failed" and "signature" in item]
+    return dict(id=uuid.uuid4().hex, items=items, complete=True, errors=[], omitted=0,
+                created=time.time(), permanent=result["permanent"])
+
+
+def locking_applications(paths: list[str]) -> list[str]:
+    """Ask Windows Restart Manager which apps use the failed files. Query only."""
+    if not paths or os.name != "nt":
+        return []
+    import ctypes
+    from ctypes import wintypes as w
+
+    class Process(ctypes.Structure):
+        _fields_ = [("pid", w.DWORD), ("started", w.FILETIME)]
+
+    class ProcessInfo(ctypes.Structure):
+        _fields_ = [("process", Process), ("name", w.WCHAR * 256), ("service", w.WCHAR * 64),
+                    ("kind", w.UINT), ("status", w.ULONG), ("session", w.DWORD), ("restartable", w.BOOL)]
+
+    handle = w.DWORD()
+    key = ctypes.create_unicode_buffer(33)
+    try:
+        manager = ctypes.WinDLL("rstrtmgr")
+        if manager.RmStartSession(ctypes.byref(handle), 0, key):
+            return []
+        try:
+            files = (w.LPCWSTR * len(paths))(*paths)
+            if manager.RmRegisterResources(handle, len(paths), files, 0, None, 0, None):
+                return []
+            needed, count, reasons = w.UINT(), w.UINT(), w.DWORD()
+            info = None
+            for _ in range(4):
+                code = manager.RmGetList(handle, ctypes.byref(needed), ctypes.byref(count), info,
+                                         ctypes.byref(reasons))
+                if code == 0:
+                    return sorted({f"{info[i].name or info[i].service} (PID {info[i].process.pid})"
+                                   for i in range(count.value)})
+                if code != 234:  # ERROR_MORE_DATA
+                    break
+                count.value = needed.value
+                info = (ProcessInfo * count.value)()
+        finally:
+            manager.RmEndSession(handle)
+    except (AttributeError, OSError):
+        pass
+    return []
 
 
 def scan_usage(root: str, stop=None, max_nodes=200000, policy: Policy | None = None) -> dict:

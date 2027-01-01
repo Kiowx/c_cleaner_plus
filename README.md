@@ -36,7 +36,28 @@
 
 Android版：https://github.com/Kiowx/Deep_Cleaner
 
-<img width="1800" height="1050" alt="QQ_1777555111436" src="https://github.com/user-attachments/assets/cd32b8bd-f39d-4090-b3ae-4d03d2a76722" />
+![常规清理估算结果（示例数据）](docs/screenshots/cleanup-zh.png)
+
+<details>
+<summary>一键体检</summary>
+
+![一键体检（示例数据）](docs/screenshots/checkup-zh.png)
+
+</details>
+
+<details>
+<summary>工具箱</summary>
+
+![工具箱](docs/screenshots/toolbox-zh.png)
+
+</details>
+
+<details>
+<summary>大文件扫描</summary>
+
+![大文件扫描（示例数据）](docs/screenshots/large-files-zh.png)
+
+</details>
 
 ## 功能概览
 

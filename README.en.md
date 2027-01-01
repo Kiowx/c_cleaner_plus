@@ -33,7 +33,28 @@
 A Windows full-disk cleanup utility covering regular cleanup, large file scanning, advanced cleanup tools, force uninstall, scheduled tasks, and a rule store.  
 Built with **Python + PySide6 + Fluent Widgets**, it provides a GUI, administrator elevation, light/dark themes, switchable sidebar layouts, and remote rule pack import.
 
-<img width="1800" height="1050" alt="QQ_1777555111436" src="https://github.com/user-attachments/assets/cd32b8bd-f39d-4090-b3ae-4d03d2a76722" />
+![Standard Cleanup estimates (sample data)](docs/screenshots/cleanup-en.png)
+
+<details>
+<summary>One-click Checkup</summary>
+
+![One-click Checkup (sample data)](docs/screenshots/checkup-en.png)
+
+</details>
+
+<details>
+<summary>Toolbox</summary>
+
+![Toolbox](docs/screenshots/toolbox-en.png)
+
+</details>
+
+<details>
+<summary>Large File Scan</summary>
+
+![Large File Scan (sample data)](docs/screenshots/large-files-en.png)
+
+</details>
 
 ## Features
 
